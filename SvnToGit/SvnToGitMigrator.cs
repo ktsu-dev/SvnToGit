@@ -282,12 +282,7 @@ public class SvnToGitMigrator
 		foreach (string remoteRef in branchRefs)
 		{
 			string svnName = SvnName(remoteRef[GitSvnRemotePrefix.Length..]);
-			string name = GitRefName(svnName);
-			if (name != svnName)
-			{
-				warnings.Add($"Cleanup: SVN branch {svnName} was migrated as {name}, because Git does not allow that name");
-			}
-
+			string name = AllowedGitName(svnName, "branch", warnings);
 			string branchName = UnusedBranchName(name, takenBranchNames);
 			if (branchName != name)
 			{
@@ -314,12 +309,7 @@ public class SvnToGitMigrator
 		foreach (string remoteRef in tagRefs)
 		{
 			string svnName = SvnName(remoteRef[(GitSvnRemotePrefix.Length + TagsPrefix.Length)..]);
-			string name = GitRefName(svnName);
-			if (name != svnName)
-			{
-				warnings.Add($"Cleanup: SVN tag {svnName} was migrated as tag {name}, because Git does not allow that name");
-			}
-
+			string name = AllowedGitName(svnName, "tag", warnings);
 			string tagName = name;
 			if (takenBranchNames.Contains(name))
 			{
@@ -355,6 +345,24 @@ public class SvnToGitMigrator
 	/// so <c>branches/my feature</c> arrives as <c>origin/my%20feature</c>.
 	/// </remarks>
 	internal static string SvnName(string escapedName) => Uri.UnescapeDataString(escapedName);
+
+	/// <summary>
+	/// Returns <see cref="GitRefName"/> of <paramref name="svnName"/>, adding a warning when that differs from it
+	/// </summary>
+	/// <param name="svnName">The SVN branch or tag name</param>
+	/// <param name="kind"><c>branch</c> or <c>tag</c></param>
+	/// <param name="warnings">The migration's warnings</param>
+	private static string AllowedGitName(string svnName, string kind, List<string> warnings)
+	{
+		string name = GitRefName(svnName);
+		if (name != svnName)
+		{
+			string migratedAs = kind == "tag" ? $"tag {name}" : name;
+			warnings.Add($"Cleanup: SVN {kind} {svnName} was migrated as {migratedAs}, because Git does not allow that name");
+		}
+
+		return name;
+	}
 
 	/// <summary>
 	/// Turns an SVN branch or tag name into one Git accepts as a branch or tag, by replacing what
