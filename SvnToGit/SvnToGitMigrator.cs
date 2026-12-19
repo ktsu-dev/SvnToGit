@@ -63,6 +63,12 @@ public class SvnToGitMigrator
 		{
 			errors.Add($"Git repository path is an existing file, not a directory: {_config.GitRepositoryPath}");
 		}
+		else if (Directory.Exists(_config.GitRepositoryPath) && Directory.EnumerateFileSystemEntries(_config.GitRepositoryPath).Any())
+		{
+			// git svn clone does not refuse an existing target: it adds its remote to a Git repository there,
+			// imports into it and switches its working tree, or leaves a half-made .git in a plain folder
+			errors.Add($"Git repository path must not exist or must be an empty directory: {_config.GitRepositoryPath}");
+		}
 
 		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile) && !File.Exists(_config.AuthorsFile))
 		{

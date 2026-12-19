@@ -155,6 +155,79 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	[DataRow("notes.txt", DisplayName = "a folder holding a file")]
+	[DataRow(".git", DisplayName = "a folder holding only .git")]
+	public async Task MigrateAsync_GitPathIsANonEmptyDirectory_ReportsAnErrorWithoutRunningGit(string entry)
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string gitPath = Path.Combine(directory, "existing");
+			Directory.CreateDirectory(gitPath);
+			if (entry == ".git")
+			{
+				Directory.CreateDirectory(Path.Combine(gitPath, entry));
+			}
+			else
+			{
+				await File.WriteAllTextAsync(Path.Combine(gitPath, entry), "precious", TestContext.CancellationToken).ConfigureAwait(false);
+			}
+
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { GitRepositoryPath = gitPath }, StubRunner(failWhen: _ => false, commands));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.AreEqual($"Git repository path must not exist or must be an empty directory: {gitPath}", result.Errors[0]);
+			Assert.IsFalse(commands.Any(command => !command.StartsWith("git svn --version", StringComparison.Ordinal)), string.Join(Environment.NewLine, commands));
+			CollectionAssert.AreEquivalent(new[] { Path.Combine(gitPath, entry) }, Directory.GetFileSystemEntries(gitPath));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_GitPathIsAnEmptyDirectory_IsAccepted()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string gitPath = Path.Combine(directory, "empty");
+			Directory.CreateDirectory(gitPath);
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { GitRepositoryPath = gitPath }, StubRunner(failWhen: _ => false));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_GitPathDoesNotExist_IsAccepted()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { GitRepositoryPath = Path.Combine(directory, "missing", "git") }, StubRunner(failWhen: _ => false));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_GitPathCannotBeCreated_ReturnsInitializationFailureWithoutCloning()
 	{
 		string directory = CreateTempDirectory();
@@ -290,7 +363,7 @@ public class SvnToGitMigratorTests
 			SvnMigrationConfig config = CreateConfig(directory);
 			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
 			await GitAsync(config.GitRepositoryPath, "config", setting, "always").ConfigureAwait(false);
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -315,7 +388,7 @@ public class SvnToGitMigratorTests
 		{
 			SvnMigrationConfig config = CreateConfig(directory);
 			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -339,7 +412,7 @@ public class SvnToGitMigratorTests
 		{
 			SvnMigrationConfig config = CreateConfig(directory);
 			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -382,7 +455,7 @@ public class SvnToGitMigratorTests
 				await GitAsync(config.GitRepositoryPath, "update-ref", $"refs/remotes/origin/tags/{tag}", commit).ConfigureAwait(false);
 			}
 
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -425,7 +498,7 @@ public class SvnToGitMigratorTests
 				await GitAsync(config.GitRepositoryPath, "pack-refs", "--all").ConfigureAwait(false);
 			}
 
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -458,7 +531,7 @@ public class SvnToGitMigratorTests
 			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
 			string svnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch master").ConfigureAwait(false);
 			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/master", svnMaster).ConfigureAwait(false);
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -491,7 +564,7 @@ public class SvnToGitMigratorTests
 			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
 			string svnCommit = await CommitTreeAsync(config.GitRepositoryPath, trunk, $"Create branch {svnBranch}").ConfigureAwait(false);
 			await GitAsync(config.GitRepositoryPath, "update-ref", $"refs/remotes/origin/{svnBranch}", svnCommit).ConfigureAwait(false);
-			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn());
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -577,14 +650,39 @@ public class SvnToGitMigratorTests
 	/// Returns a runner that answers the git-svn commands itself, so no SVN server or git-svn install is
 	/// needed, and runs every other git command for real.
 	/// </summary>
-	private static Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> RealGitRunnerWithStubbedSvn() =>
+	/// <remarks>
+	/// The migrator refuses a Git repository path that isn't empty, so a test prepares the repository
+	/// <c>git svn clone</c> would leave behind elsewhere, and the stubbed clone moves it into place.
+	/// </remarks>
+	/// <param name="preparedClone">The directory to move to the clone's target, from <see cref="StageClone"/></param>
+	private static Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> RealGitRunnerWithStubbedSvn(string preparedClone) =>
 		(fileName, arguments, cancellationToken) =>
 		{
 			string[] args = [.. arguments];
-			return args.Length > 0 && args[0] == "svn"
-				? Task.FromResult(new ProcessResult(0, string.Empty, string.Empty))
-				: ProcessRunner.RunCommandAsync(fileName, args, cancellationToken);
+			if (args.Length > 0 && args[0] == "svn")
+			{
+				if (args.Length > 3 && args[1] == "clone")
+				{
+					Directory.Delete(args[3]);
+					Directory.Move(preparedClone, args[3]);
+				}
+
+				return Task.FromResult(new ProcessResult(0, string.Empty, string.Empty));
+			}
+
+			return ProcessRunner.RunCommandAsync(fileName, args, cancellationToken);
 		};
+
+	/// <summary>
+	/// Moves a repository built at <paramref name="gitRepositoryPath"/> aside, so the path is free when the
+	/// migration validates it, and returns where it went
+	/// </summary>
+	private static string StageClone(string gitRepositoryPath)
+	{
+		string staged = $"{gitRepositoryPath}-prepared";
+		Directory.Move(gitRepositoryPath, staged);
+		return staged;
+	}
 
 	/// <summary>
 	/// Builds the repository <c>git svn clone --stdlayout</c> leaves behind for an SVN repository with trunk,
