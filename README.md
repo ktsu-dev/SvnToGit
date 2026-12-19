@@ -61,7 +61,7 @@ The TUI presents four options:
 | Prompt | Required | Notes |
 |---|---|---|
 | SVN repository URL or local path | yes | An `http://`, `https://`, `svn://`, `svn+ssh://` or `file://` URL, or the directory of a local repository made by `svnadmin create`, which is passed to git-svn as a `file://` URL. A working copy from `svn checkout` is not a repository and is refused: give its repository URL instead (`svn info --show-item repos-root-url`). |
-| Git repository path | no | Defaults to `<name>-git`, where `<name>` is the last segment of the URL or path. |
+| Git repository path | no | Defaults to `<name>-git`, where `<name>` is the last segment of the URL or path. It must not exist yet, or be an empty folder: the migration refuses a folder with anything in it, including an existing Git repository. |
 | Authors file | no | One mapping per line: `svnuser = Full Name <email@example.com>`. |
 | Preserve empty directories | no | Defaults to `yes`. |
 | Advanced options | no | Toggles exclude-tags / exclude-branches lists. |
