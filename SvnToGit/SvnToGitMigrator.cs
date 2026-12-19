@@ -559,9 +559,39 @@ public class SvnToGitMigrator
 		}
 
 		return Directory.Exists(svnRepositoryPath) && IsSvnRepositoryDirectory(svnRepositoryPath)
-			? new Uri(Path.GetFullPath(svnRepositoryPath)).AbsoluteUri
+			? LocalPathToFileUrl(Path.GetFullPath(svnRepositoryPath))
 			: null;
 	}
+
+	/// <summary>
+	/// Builds the <c>file://</c> URL of an absolute local path, escaping every character of each segment
+	/// </summary>
+	/// <remarks>
+	/// <see cref="Uri"/> treats a <c>%XX</c> already in a path as escaped and keeps it, so git-svn would decode
+	/// <c>pc%41t</c> to <c>pcAt</c> and open a different directory. Escaping each segment turns <c>%</c> into <c>%25</c>.
+	/// A Windows drive (<c>C:</c>) is kept as it is, and a UNC path's server becomes the URL's host.
+	/// </remarks>
+	/// <param name="fullPath">An absolute path, as <see cref="Path.GetFullPath(string)"/> returns</param>
+	internal static string LocalPathToFileUrl(string fullPath)
+	{
+		// Only the platform's own separators: on Linux and macOS a backslash is an ordinary character in a name
+		string path = fullPath.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/');
+		string host = string.Empty;
+		if (path.StartsWith("//", StringComparison.Ordinal))
+		{
+			int hostEnd = path.IndexOf('/', 2);
+			host = hostEnd < 0 ? path[2..] : path[2..hostEnd];
+			path = hostEnd < 0 ? string.Empty : path[hostEnd..];
+		}
+
+		IEnumerable<string> segments = path.TrimStart('/').Split('/')
+			.Select((segment, index) => index == 0 && IsWindowsDrive(segment) ? segment : Uri.EscapeDataString(segment));
+
+		return $"file://{Uri.EscapeDataString(host)}/{string.Join("/", segments)}";
+	}
+
+	private static bool IsWindowsDrive(string segment) =>
+		segment.Length == 2 && segment[1] == ':' && ((segment[0] is >= 'A' and <= 'Z') || (segment[0] is >= 'a' and <= 'z'));
 
 	/// <summary>
 	/// Explains why an existing local directory given as the SVN repository can't be opened by git-svn

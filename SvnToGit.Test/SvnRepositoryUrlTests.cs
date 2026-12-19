@@ -72,6 +72,52 @@ public class SvnRepositoryUrlTests
 	}
 
 	[TestMethod]
+	public void ResolveSvnUrl_LocalDirectoryWithPercentEscapeInItsPath_EscapesThePercentSign()
+	{
+		string parent = SvnRepositoryFixture.CreateTempDirectory();
+
+		try
+		{
+			string directory = Path.Combine(parent, "pc%41t", "repo");
+			Directory.CreateDirectory(directory);
+			File.WriteAllText(Path.Combine(directory, "format"), "5\n");
+			Directory.CreateDirectory(Path.Combine(directory, "db"));
+
+			string? url = SvnToGitMigrator.ResolveSvnUrl(directory);
+
+			Assert.IsNotNull(url);
+			Assert.Contains("/pc%2541t/repo", url);
+			Assert.AreEqual(Path.GetFullPath(directory), new Uri(url).LocalPath);
+		}
+		finally
+		{
+			Directory.Delete(parent, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void LocalPathToFileUrl_EscapesEachSegment()
+	{
+		string root = OperatingSystem.IsWindows() ? @"C:\" : "/";
+		string path = Path.Combine(root, "svn", "my repo#1", "pc%41t");
+
+		string url = SvnToGitMigrator.LocalPathToFileUrl(path);
+
+		Assert.AreEqual(OperatingSystem.IsWindows() ? "file:///C:/svn/my%20repo%231/pc%2541t" : "file:///svn/my%20repo%231/pc%2541t", url);
+	}
+
+	[TestMethod]
+	public void LocalPathToFileUrl_UncPath_UsesTheServerAsHost()
+	{
+		if (!OperatingSystem.IsWindows())
+		{
+			Assert.Inconclusive("UNC paths exist only on Windows.");
+		}
+
+		Assert.AreEqual("file://server/share/pc%2541t", SvnToGitMigrator.LocalPathToFileUrl(@"\\server\share\pc%41t"));
+	}
+
+	[TestMethod]
 	public void ValidateConfiguration_SvnRepositoryDirectory_ReportsNoRepositoryError()
 	{
 		string directory = SvnRepositoryFixture.CreateRepositoryDirectory();
