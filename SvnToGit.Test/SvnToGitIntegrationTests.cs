@@ -17,6 +17,38 @@ public class SvnToGitIntegrationTests
 	public TestContext TestContext { get; set; } = null!;
 
 	[TestMethod]
+	public async Task MigrateAsync_LocalRepositoryPathContainsPercentEscape_MigratesFromThatPath()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			// git-svn decodes %41 to A, so an unescaped URL would point at .../pcAt/svn instead
+			string svnRepository = Path.Combine(directory, "pc%41t", "svn");
+			Directory.CreateDirectory(Path.GetDirectoryName(svnRepository)!);
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.AreEqual("hello", (await File.ReadAllTextAsync(Path.Combine(gitRepository, "readme.txt"), TestContext.CancellationToken).ConfigureAwait(false)).Trim());
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_LocalRepositoryGivenAsAPlainPath_MigratesTheTrunkHistory()
 	{
 		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
@@ -66,7 +98,7 @@ public class SvnToGitIntegrationTests
 		{
 			string svnRepository = Path.Combine(directory, "svn");
 			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
-			string url = new Uri(Path.GetFullPath(svnRepository)).AbsoluteUri;
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
 			await RunAsync("svn", "copy", "--quiet", "-m", "Tag v1", $"{url}/trunk", $"{url}/tags/v1").ConfigureAwait(false);
 
 			// tag.gpgSign makes a plain `git tag` annotated and signed. A non-interactive editor makes git
@@ -106,7 +138,7 @@ public class SvnToGitIntegrationTests
 		{
 			string svnRepository = Path.Combine(directory, "svn");
 			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
-			string url = new Uri(Path.GetFullPath(svnRepository)).AbsoluteUri;
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
 			await RunAsync("svn", "copy", "--quiet", "-m", "Create the git-svn branch", $"{url}/trunk", $"{url}/branches/git-svn").ConfigureAwait(false);
 
 			string gitRepository = Path.Combine(directory, "git");
@@ -140,7 +172,7 @@ public class SvnToGitIntegrationTests
 		{
 			string svnRepository = Path.Combine(directory, "svn");
 			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
-			string url = new Uri(Path.GetFullPath(svnRepository)).AbsoluteUri;
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
 			await RunAsync("svn", "copy", "--quiet", "-m", "Tag feature", $"{url}/branches/feature", $"{url}/tags/feature").ConfigureAwait(false);
 
 			string gitRepository = Path.Combine(directory, "git");
@@ -177,7 +209,7 @@ public class SvnToGitIntegrationTests
 	private static async Task CreateSvnRepositoryAsync(string directory, string svnRepository)
 	{
 		await RunAsync("svnadmin", "create", svnRepository).ConfigureAwait(false);
-		string url = new Uri(Path.GetFullPath(svnRepository)).AbsoluteUri;
+		string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
 
 		await RunAsync("svn", "mkdir", "--quiet", "-m", "Create the standard layout", $"{url}/trunk", $"{url}/branches", $"{url}/tags").ConfigureAwait(false);
 
