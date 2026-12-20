@@ -162,6 +162,44 @@ public class SvnToGitIntegrationTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnBranchAndTagWithSpaces_BecomeRefsWithoutPercentEscapes()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+			string url = new Uri(Path.GetFullPath(svnRepository)).AbsoluteUri;
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch my feature", $"{url}/trunk", $"{url}/branches/my%20feature").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Tag release 2", $"{url}/trunk", $"{url}/tags/release%202").ConfigureAwait(false);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string branches = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/heads").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedSanitizedBranches, branches.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			string tags = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/tags").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedSanitizedTags, tags.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			Assert.Contains("Cleanup: SVN branch my feature was migrated as my-feature, because Git does not allow that name", result.Warnings);
+			Assert.Contains("Cleanup: SVN tag release 2 was migrated as tag release-2, because Git does not allow that name", result.Warnings);
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_SvnBranchAndTagWithTheSameName_LeavesNoAmbiguousRef()
 	{
 		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
@@ -201,6 +239,10 @@ public class SvnToGitIntegrationTests
 	}
 
 	private static readonly string[] ExpectedRenamedTag = ["svn-feature"];
+
+	private static readonly string[] ExpectedSanitizedBranches = ["master", "feature", "my-feature"];
+
+	private static readonly string[] ExpectedSanitizedTags = ["release-2"];
 
 	/// <summary>
 	/// Creates an SVN repository at <paramref name="svnRepository"/> with the standard layout, a

@@ -15,6 +15,12 @@ public class SvnToGitMigratorTests
 
 	private static readonly string[] ExpectedTags = ["1.0", "2.0"];
 
+	private static readonly string[] ExpectedSanitizedNameWarnings =
+	[
+		"Cleanup: SVN branch my feature was migrated as my-feature, because Git does not allow that name",
+		"Cleanup: SVN tag release 2 was migrated as tag release-2, because Git does not allow that name",
+	];
+
 	public TestContext TestContext { get; set; } = null!;
 
 	[TestMethod]
@@ -581,6 +587,113 @@ public class SvnToGitMigratorTests
 		finally
 		{
 			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_SvnNamesGitSvnEscaped_CreatesDecodedSafeRefsWithWarnings()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/100%25\n  origin/tags/release%202\n";
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string[] created = [.. commands.Where(c => c.Contains(" branch ", StringComparison.Ordinal) || c.Contains(" tag ", StringComparison.Ordinal))];
+			string log = string.Join(Environment.NewLine, commands);
+			Assert.HasCount(3, created, log);
+			Assert.IsTrue(created.Any(c => c.Contains(" branch my-feature origin/my%20feature ", StringComparison.Ordinal)), log);
+			Assert.IsTrue(created.Any(c => c.Contains(" branch 100% origin/100%25 ", StringComparison.Ordinal)), log);
+			Assert.IsTrue(created.Any(c => c.Contains(" tag release-2 origin/tags/release%202 ", StringComparison.Ordinal)), log);
+			CollectionAssert.AreEquivalent(ExpectedSanitizedNameWarnings, result.Warnings.ToArray());
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_TwoSvnBranchesBecomeTheSameGitName_RenamesTheSecondWithAWarning()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/my%3Afeature\n";
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string log = string.Join(Environment.NewLine, commands);
+			Assert.IsTrue(commands.Any(c => c.Contains(" branch my-feature origin/my%20feature ", StringComparison.Ordinal)), log);
+			Assert.IsTrue(commands.Any(c => c.Contains(" branch svn-my-feature origin/my%3Afeature ", StringComparison.Ordinal)), log);
+			Assert.Contains("Cleanup: SVN branch my:feature was migrated as svn-my-feature, because a branch named my-feature already exists", result.Warnings);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_ExclusionNamesAnEscapedSvnBranch_MatchesTheSvnName()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnMigrationConfig config = CreateConfig(directory) with { ExcludeBranches = ["my feature"], ExcludeTags = ["release 2"] };
+			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/tags/release%202\n";
+			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands, remotes));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string log = string.Join(Environment.NewLine, commands);
+			Assert.IsFalse(commands.Any(c => c.Contains(" branch ", StringComparison.Ordinal) || c.Contains(" tag ", StringComparison.Ordinal)), log);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	[DataRow("feature", "feature")]
+	[DataRow("100%", "100%")]
+	[DataRow("my feature", "my-feature")]
+	[DataRow("a~b^c:d?e*f[g\\h", "a-b-c-d-e-f-g-h")]
+	[DataRow("tab\there", "tab-here")]
+	[DataRow("a..b", "a-.b")]
+	[DataRow("a...b", "a--.b")]
+	[DataRow("x@{y", "x-{y")]
+	[DataRow(".hidden", "_hidden")]
+	[DataRow("a/.b", "a/_b")]
+	[DataRow("-x", "_x")]
+	[DataRow("release.lock", "release-lock")]
+	[DataRow("ends.", "ends-")]
+	[DataRow("@", "_")]
+	public void GitRefName_ReplacesWhatGitRejects(string svnName, string expected) =>
+		Assert.AreEqual(expected, SvnToGitMigrator.GitRefName(svnName));
+
+	[TestMethod]
+	public async Task GitRefName_EveryResult_PassesGitCheckRefFormat()
+	{
+		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "café"];
+		foreach (string name in names)
+		{
+			string gitName = SvnToGitMigrator.GitRefName(name);
+			ProcessResult check = await ProcessRunner.RunCommandAsync("git", ["check-ref-format", "--branch", gitName], TestContext.CancellationToken).ConfigureAwait(false);
+			Assert.AreEqual(0, check.ExitCode, $"{name} -> {gitName}: {check.StandardError}");
 		}
 	}
 

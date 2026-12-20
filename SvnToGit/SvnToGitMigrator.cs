@@ -3,6 +3,7 @@
 namespace ktsu.SvnToGit.Core;
 
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using System.Text.RegularExpressions;
 
 /// <summary>
@@ -286,11 +287,12 @@ public class SvnToGitMigrator
 		// whatever order the refs are listed in (origin/tags/* sorts before most branch names)
 		foreach (string remoteRef in branchRefs)
 		{
-			string name = remoteRef[GitSvnRemotePrefix.Length..];
+			string svnName = SvnName(remoteRef[GitSvnRemotePrefix.Length..]);
+			string name = AllowedGitName(svnName, "branch", warnings);
 			string branchName = UnusedBranchName(name, takenBranchNames);
 			if (branchName != name)
 			{
-				warnings.Add($"Cleanup: SVN branch {name} was migrated as {branchName}, because a branch named {name} already exists");
+				warnings.Add($"Cleanup: SVN branch {svnName} was migrated as {branchName}, because a branch named {name} already exists");
 			}
 
 			GitCommandResult refResult = await CreateBranchAsync(branchName, remoteRef, progress, cancellationToken).ConfigureAwait(false);
@@ -307,25 +309,26 @@ public class SvnToGitMigrator
 		// another branch's, nor another SVN tag's. Tags are compared without case like branches, because on
 		// NTFS and APFS refs/tags/V1.0 is the same file as refs/tags/v1.0, so the second of two SVN tags that
 		// differ only by case is renamed too.
-		IEnumerable<string> tagNames = tagRefs.Select(remoteRef => remoteRef[(GitSvnRemotePrefix.Length + TagsPrefix.Length)..]);
+		IEnumerable<string> tagNames = tagRefs.Select(remoteRef => GitRefName(SvnName(remoteRef[(GitSvnRemotePrefix.Length + TagsPrefix.Length)..])));
 		HashSet<string> takenNames = new([.. takenBranchNames, .. tagNames], StringComparer.OrdinalIgnoreCase);
 		HashSet<string> createdTagNames = new(StringComparer.OrdinalIgnoreCase);
 		foreach (string remoteRef in tagRefs)
 		{
-			string name = remoteRef[(GitSvnRemotePrefix.Length + TagsPrefix.Length)..];
+			string svnName = SvnName(remoteRef[(GitSvnRemotePrefix.Length + TagsPrefix.Length)..]);
+			string name = AllowedGitName(svnName, "tag", warnings);
 			string tagName = name;
 			if (takenBranchNames.Contains(name))
 			{
 				tagName = UnusedBranchName(name, takenNames);
 				takenNames.Add(tagName);
-				warnings.Add($"Cleanup: SVN tag {name} was migrated as tag {tagName}, because a branch named {name} already exists");
+				warnings.Add($"Cleanup: SVN tag {svnName} was migrated as tag {tagName}, because a branch named {name} already exists");
 			}
 			else if (createdTagNames.Contains(name))
 			{
 				string existing = createdTagNames.First(created => string.Equals(created, name, StringComparison.OrdinalIgnoreCase));
 				tagName = UnusedBranchName(name, takenNames);
 				takenNames.Add(tagName);
-				warnings.Add($"Cleanup: SVN tag {name} was migrated as tag {tagName}, because a tag named {existing} already exists");
+				warnings.Add($"Cleanup: SVN tag {svnName} was migrated as tag {tagName}, because a tag named {existing} already exists");
 			}
 
 			createdTagNames.Add(tagName);
@@ -338,6 +341,77 @@ public class SvnToGitMigrator
 		}
 
 		return result;
+	}
+
+	/// <summary>
+	/// Undoes git-svn's escaping of an SVN branch or tag name in its remote ref
+	/// </summary>
+	/// <remarks>
+	/// git-svn percent-escapes every character that is illegal or special in a Git ref name, and <c>%</c> itself,
+	/// so <c>branches/my feature</c> arrives as <c>origin/my%20feature</c>.
+	/// </remarks>
+	internal static string SvnName(string escapedName) => Uri.UnescapeDataString(escapedName);
+
+	/// <summary>
+	/// Returns <see cref="GitRefName"/> of <paramref name="svnName"/>, adding a warning when that differs from it
+	/// </summary>
+	/// <param name="svnName">The SVN branch or tag name</param>
+	/// <param name="kind"><c>branch</c> or <c>tag</c></param>
+	/// <param name="warnings">The migration's warnings</param>
+	private static string AllowedGitName(string svnName, string kind, List<string> warnings)
+	{
+		string name = GitRefName(svnName);
+		if (name != svnName)
+		{
+			string migratedAs = kind == "tag" ? $"tag {name}" : name;
+			warnings.Add($"Cleanup: SVN {kind} {svnName} was migrated as {migratedAs}, because Git does not allow that name");
+		}
+
+		return name;
+	}
+
+	/// <summary>
+	/// Turns an SVN branch or tag name into one Git accepts as a branch or tag, by replacing what
+	/// <c>git check-ref-format --branch</c> rejects with <c>-</c>, or with <c>_</c> at the start of a name or component
+	/// </summary>
+	/// <returns><paramref name="svnName"/> itself when Git already allows it</returns>
+	internal static string GitRefName(string svnName)
+	{
+		// Control characters, space, and ~ ^ : ? * [ \ are never allowed
+		StringBuilder builder = new(svnName.Length);
+		foreach (char c in svnName)
+		{
+			builder.Append(c < ' ' || c == '\x7f' || " ~^:?*[\\".Contains(c, StringComparison.Ordinal) ? '-' : c);
+		}
+
+		// Nor @{, or two dots in a row. StringBuilder.Replace is ordinal, and is there on every target framework.
+		builder.Replace("@{", "-{");
+		while (builder.ToString().Contains("..", StringComparison.Ordinal))
+		{
+			builder.Replace("..", "-.");
+		}
+
+		string name = builder.ToString();
+
+		// Nor an empty component, one starting with a dot, or one ending in .lock
+		IEnumerable<string> components = name.Split('/', StringSplitOptions.RemoveEmptyEntries)
+			.Select(component => component.StartsWith('.') ? $"_{component[1..]}" : component)
+			.Select(component => component.EndsWith(".lock", StringComparison.Ordinal) ? $"{component[..^".lock".Length]}-lock" : component);
+		name = string.Join("/", components);
+
+		// Nor a name ending in a dot, or the name @
+		if (name.EndsWith('.'))
+		{
+			name = $"{name[..^1]}-";
+		}
+
+		if (name is "" or "@")
+		{
+			return "_";
+		}
+
+		// git branch and git tag would read a name starting with - as an option
+		return name.StartsWith('-') ? $"_{name[1..]}" : name;
 	}
 
 	/// <summary>
@@ -526,7 +600,7 @@ public class SvnToGitMigrator
 	/// </summary>
 	private bool IsExcludedRemoteRef(string remoteRef)
 	{
-		string name = remoteRef[GitSvnRemotePrefix.Length..];
+		string name = SvnName(remoteRef[GitSvnRemotePrefix.Length..]);
 		return name.StartsWith(TagsPrefix, StringComparison.Ordinal)
 			? ExclusionNames(_config.ExcludeTags).Contains(name[TagsPrefix.Length..], StringComparer.Ordinal)
 			: ExclusionNames(_config.ExcludeBranches).Contains(name, StringComparer.Ordinal);
