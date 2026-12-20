@@ -15,7 +15,7 @@ public record SvnMigrationConfig
 	public required string SvnRepositoryPath { get; init; }
 
 	/// <summary>
-	/// Path where the Git repository will be created
+	/// Path where the Git repository will be created. It must not exist, or must be an empty directory
 	/// </summary>
 	public required string GitRepositoryPath { get; init; }
 
