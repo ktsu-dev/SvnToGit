@@ -332,6 +332,30 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_RelativeAuthorsFile_PassesItsFullPathToTheClone()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			// The clone runs from the new repository's directory, so a path relative to the caller's must be resolved first
+			string authorsFile = Path.Combine(directory, "authors.txt");
+			await File.WriteAllTextAsync(authorsFile, "user = User <user@example.com>", TestContext.CancellationToken).ConfigureAwait(false);
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { AuthorsFile = Path.GetRelativePath(Environment.CurrentDirectory, authorsFile) }, StubRunner(failWhen: _ => false, commands));
+
+			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			string clone = commands.Single(c => c.Contains(" svn clone ", StringComparison.Ordinal));
+			Assert.Contains($" --authors-file={Path.GetFullPath(authorsFile)} ", clone);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_WithoutExclusions_DoesNotPassIgnoreRefs()
 	{
 		string directory = CreateTempDirectory();
