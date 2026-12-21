@@ -339,7 +339,7 @@ public class SvnToGitMigratorTests
 				ExcludeBranches = ["experimental"],
 				ExcludeTags = ["v1.0"],
 			};
-			string remotes = "  origin/trunk\n  origin/feature\n  origin/experimental\n  origin/tags/v1.0\n  origin/tags/v2.0\n";
+			string remotes = "origin/trunk\norigin/feature\norigin/experimental\norigin/tags/v1.0\norigin/tags/v2.0\n";
 			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -598,7 +598,7 @@ public class SvnToGitMigratorTests
 		try
 		{
 			List<string> commands = [];
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/100%25\n  origin/tags/release%202\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/100%25\norigin/tags/release%202\n";
 			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -619,6 +619,32 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnNamesEndingInUnicodeSpace_KeepsTheSpaceInRefNames()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			// git-svn escapes only ASCII space and tab, so a no-break or ideographic space reaches the ref name as is
+			List<string> commands = [];
+			string remotes = "origin/trunk\norigin/release\u00A0\r\norigin/tags/v1\u3000\n";
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string log = string.Join(Environment.NewLine, commands);
+			Assert.IsTrue(commands.Any(c => c.Contains(" branch release\u00A0 origin/release\u00A0 ", StringComparison.Ordinal)), log);
+			Assert.IsTrue(commands.Any(c => c.Contains(" tag v1\u3000 origin/tags/v1\u3000 ", StringComparison.Ordinal)), log);
+			Assert.IsEmpty(result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_TwoSvnBranchesBecomeTheSameGitName_RenamesTheSecondWithAWarning()
 	{
 		string directory = CreateTempDirectory();
@@ -626,7 +652,7 @@ public class SvnToGitMigratorTests
 		try
 		{
 			List<string> commands = [];
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/my%3Afeature\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/my%3Afeature\n";
 			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -652,7 +678,7 @@ public class SvnToGitMigratorTests
 		{
 			List<string> commands = [];
 			SvnMigrationConfig config = CreateConfig(directory) with { ExcludeBranches = ["my feature"], ExcludeTags = ["release 2"] };
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/tags/release%202\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/tags/release%202\n";
 			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -744,7 +770,7 @@ public class SvnToGitMigratorTests
 	private static Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> StubRunner(
 		Func<string[], bool> failWhen,
 		List<string>? commands = null,
-		string remoteBranches = "  origin/trunk\n  origin/feature\n") =>
+		string remoteBranches = "origin/trunk\norigin/feature\n") =>
 		(fileName, arguments, _) =>
 		{
 			string[] args = [.. arguments];

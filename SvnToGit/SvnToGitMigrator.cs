@@ -255,9 +255,7 @@ public class SvnToGitMigrator
 		// Compared without case, because on NTFS and APFS refs/heads/Master is the same file as
 		// refs/heads/master, and a clone of the result there could not hold both
 		HashSet<string> takenBranchNames = new(
-			localBranchesResult.StandardOutput
-				.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-				.Select(line => line.Trim()),
+			RefLines(localBranchesResult.StandardOutput),
 			StringComparer.OrdinalIgnoreCase);
 
 		// Convert remote branches to local branches. List them with plumbing, because git branch -r follows
@@ -273,9 +271,7 @@ public class SvnToGitMigrator
 		// Parse remote refs. Trunk is already the checked-out branch, and is matched exactly, so a branch
 		// whose name merely contains "trunk" is still migrated. The clone is always --stdlayout, so an
 		// origin/git-svn ref here is a real SVN branch named git-svn, and is migrated like any other.
-		List<string> remoteRefs = [.. result.StandardOutput
-			.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-			.Select(line => line.Trim())
+		List<string> remoteRefs = [.. RefLines(result.StandardOutput)
 			.Where(line => line.StartsWith(GitSvnRemotePrefix, StringComparison.Ordinal))
 			.Where(line => line is not TrunkRemoteRef)
 			.Where(line => !IsExcludedRemoteRef(line))];
@@ -605,6 +601,20 @@ public class SvnToGitMigrator
 			? ExclusionNames(_config.ExcludeTags).Contains(name[TagsPrefix.Length..], StringComparer.Ordinal)
 			: ExclusionNames(_config.ExcludeBranches).Contains(name, StringComparer.Ordinal);
 	}
+
+	/// <summary>
+	/// Splits <c>git for-each-ref --format</c> output into its ref names, one per line
+	/// </summary>
+	/// <remarks>
+	/// Only the line terminator is removed. <see cref="string.Trim()"/> would also strip a no-break or
+	/// ideographic space that ends an SVN name, which git-svn leaves unescaped in the ref name, and the
+	/// trimmed name would then name a ref that does not exist.
+	/// </remarks>
+	/// <param name="output">The command's standard output</param>
+	internal static IEnumerable<string> RefLines(string output) =>
+		output.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Length > 0);
 
 	private static bool IsTagRef(string remoteRef) =>
 		remoteRef[GitSvnRemotePrefix.Length..].StartsWith(TagsPrefix, StringComparison.Ordinal);
