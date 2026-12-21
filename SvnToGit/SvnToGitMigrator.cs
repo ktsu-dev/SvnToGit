@@ -511,7 +511,10 @@ public class SvnToGitMigrator
 
 			if (result.ExitCode != 0)
 			{
-				progress?.Report(new MigrationProgress("Error", $"Git command failed: {result.StandardError}", 0, default, default)
+				// git svn writes its routine chatter to stderr too, so report only the part that explains the failure.
+				// The progress report keeps the full stderr for diagnostics.
+				string error = SummarizeGitError(result.StandardError);
+				progress?.Report(new MigrationProgress("Error", $"Git command failed: {FirstLine(error)}", 0, default, default)
 				{
 					Errors = [result.StandardError]
 				});
@@ -520,7 +523,7 @@ public class SvnToGitMigrator
 				{
 					Success = false,
 					StandardOutput = result.StandardOutput,
-					StandardError = result.StandardError
+					StandardError = error
 				};
 			}
 
@@ -573,6 +576,59 @@ public class SvnToGitMigrator
 				StandardError = ex.Message
 			};
 		}
+	}
+
+	/// <summary>
+	/// The number of trailing stderr lines reported when a failed git command printed no
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line
+	/// </summary>
+	internal const int FallbackErrorLineCount = 5;
+
+	/// <summary>
+	/// Reduces a failed git command's stderr to the lines that explain the failure: those from the first
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line onward, or the last few lines when there is none.
+	/// <c>hint:</c> lines and git-svn's branch-following progress are left out either way.
+	/// </summary>
+	/// <param name="standardError">Everything the command wrote to stderr</param>
+	/// <returns>The lines to report, joined with newlines</returns>
+	internal static string SummarizeGitError(string standardError)
+	{
+		string[] lines = [.. standardError
+			.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Trim().Length > 0 && !IsGitChatter(line))];
+
+		int first = Array.FindIndex(lines, IsGitErrorLine);
+		IEnumerable<string> reported = first >= 0
+			? lines.Skip(first)
+			: lines.Skip(Math.Max(0, lines.Length - FallbackErrorLineCount));
+
+		string summary = string.Join("\n", reported);
+		return summary.Length > 0 ? summary : standardError.Trim();
+	}
+
+	private static bool IsGitErrorLine(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("error:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("ERROR", StringComparison.Ordinal);
+	}
+
+	private static bool IsGitChatter(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("hint:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found possible branch point:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found branch parent:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Following parent with do_switch", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Successfully followed parent", StringComparison.Ordinal);
+	}
+
+	private static string FirstLine(string text)
+	{
+		int newline = text.IndexOf('\n', StringComparison.Ordinal);
+		return newline < 0 ? text : text[..newline];
 	}
 
 	/// <summary>
