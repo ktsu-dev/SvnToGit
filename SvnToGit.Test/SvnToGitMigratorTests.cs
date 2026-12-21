@@ -682,13 +682,15 @@ public class SvnToGitMigratorTests
 	[DataRow("release.lock", "release-lock")]
 	[DataRow("ends.", "ends-")]
 	[DataRow("@", "_")]
+	[DataRow("HEAD", "_HEAD")]
+	[DataRow("release/HEAD", "release/HEAD")]
 	public void GitRefName_ReplacesWhatGitRejects(string svnName, string expected) =>
 		Assert.AreEqual(expected, SvnToGitMigrator.GitRefName(svnName));
 
 	[TestMethod]
 	public async Task GitRefName_EveryResult_PassesGitCheckRefFormat()
 	{
-		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "café"];
+		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "HEAD", "café"];
 		foreach (string name in names)
 		{
 			string gitName = SvnToGitMigrator.GitRefName(name);

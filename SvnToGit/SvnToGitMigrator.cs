@@ -410,6 +410,12 @@ public class SvnToGitMigrator
 			return "_";
 		}
 
+		// Nor the name HEAD: git branch rejects it, and a tag named HEAD is shadowed by the repository's HEAD
+		if (name == "HEAD")
+		{
+			return "_HEAD";
+		}
+
 		// git branch and git tag would read a name starting with - as an option
 		return name.StartsWith('-') ? $"_{name[1..]}" : name;
 	}

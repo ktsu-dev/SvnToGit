@@ -14,6 +14,10 @@ public class SvnToGitIntegrationTests
 {
 	private static readonly string[] ExpectedBranchesWithGitSvn = ["master", "feature", "git-svn"];
 
+	private static readonly string[] ExpectedBranchesWithReservedNames = ["master", "feature", "_HEAD", "_dash", "ok"];
+
+	private static readonly string[] ExpectedTagsWithReservedNames = ["_v1"];
+
 	public TestContext TestContext { get; set; } = null!;
 
 	[TestMethod]
@@ -123,6 +127,47 @@ public class SvnToGitIntegrationTests
 		finally
 		{
 			Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", originalGlobalConfig);
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_SvnRefsNamedHeadOrStartingWithADash_MigratesEveryRefUnderAnAllowedName()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch HEAD", $"{url}/trunk", $"{url}/branches/HEAD").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch -dash", $"{url}/trunk", $"{url}/branches/-dash").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch ok", $"{url}/trunk", $"{url}/branches/ok").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Tag -v1", $"{url}/trunk", $"{url}/tags/-v1").ConfigureAwait(false);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string branches = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/heads").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedBranchesWithReservedNames, branches.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			string tags = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/tags").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedTagsWithReservedNames, tags.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			Assert.AreEqual("refs/heads/master", (await RunAsync("git", "-C", gitRepository, "symbolic-ref", "HEAD").ConfigureAwait(false)).Trim());
+			Assert.Contains("Cleanup: SVN branch HEAD was migrated as _HEAD, because Git does not allow that name", result.Warnings);
+			Assert.Contains("Cleanup: SVN tag -v1 was migrated as tag _v1, because Git does not allow that name", result.Warnings);
+		}
+		finally
+		{
 			DeleteDirectory(directory);
 		}
 	}
