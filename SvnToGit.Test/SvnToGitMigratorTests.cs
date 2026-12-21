@@ -443,6 +443,43 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnTagDeletedAndRecreated_TagsTheRevisionItWasCopiedFrom()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// git-svn records a tag that was deleted and copied again as a merge: its first parent is the
+			// deleted tag's commit, and its second the revision it was copied from, whose tree it shares
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "HEAD").ConfigureAwait(false);
+			string deletedTag = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create tag 3.0").ConfigureAwait(false);
+			string copySource = await GitAsync(config.GitRepositoryPath, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", "refs/remotes/origin/tags/2.0^{tree}", "-p", trunk, "-m", "Change trunk").ConfigureAwait(false);
+			string recreatedTag = await GitAsync(config.GitRepositoryPath, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", $"{copySource}^{{tree}}", "-p", deletedTag, "-p", copySource, "-m", "Create tag 3.0 again").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/tags/3.0", recreatedTag).ConfigureAwait(false);
+
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.AreEqual(copySource, await GitAsync(config.GitRepositoryPath, "rev-parse", "3.0^{commit}").ConfigureAwait(false));
+
+			// The plain copy and the copy with a change of its own are tagged as before
+			Assert.AreEqual(trunk, await GitAsync(config.GitRepositoryPath, "rev-parse", "1.0^{commit}").ConfigureAwait(false));
+			Assert.AreEqual(
+				await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/remotes/origin/tags/2.0").ConfigureAwait(false),
+				await GitAsync(config.GitRepositoryPath, "rev-parse", "2.0^{commit}").ConfigureAwait(false));
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_SvnTagNamedLikeABranch_MigratesTheTagUnderAnotherNameWithAWarning()
 	{
 		string directory = CreateTempDirectory();
