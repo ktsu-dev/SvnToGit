@@ -554,6 +554,44 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_CleanupFailsAfterARename_KeepsTheRenameWarningOnTheFailedResult()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// origin/master is renamed to svn-master before origin/trunk-fixes, which is listed after it, fails
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
+			string svnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch master").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/master", svnMaster).ConfigureAwait(false);
+			Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> realGit = RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath));
+			SvnToGitMigrator migrator = new(config, (fileName, arguments, cancellationToken) =>
+			{
+				string[] args = [.. arguments];
+				return args.Contains("branch") && args.Contains("trunk-fixes")
+					? Task.FromResult(new ProcessResult(128, string.Empty, "fatal: cannot lock ref"))
+					: realGit(fileName, args, cancellationToken);
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.Contains("Cleanup failed: could not create branch trunk-fixes", result.Errors[0]);
+			Assert.AreEqual(svnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "svn-master").ConfigureAwait(false));
+			Assert.HasCount(1, result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+			Assert.Contains("SVN branch master was migrated as svn-master", result.Warnings[0]);
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	[DataRow("Master")]
 	[DataRow("MASTER")]
 	public async Task MigrateAsync_SvnBranchNamedLikeAnExistingLocalBranchButForCase_MigratesItUnderAnotherNameWithAWarning(string svnBranch)
