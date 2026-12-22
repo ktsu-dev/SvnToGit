@@ -14,7 +14,7 @@ A guided .NET 10 CLI that migrates a Subversion repository to Git, wrapping `git
 
 `SvnToGit.Cli` is a menu-driven TUI that walks a user through:
 
-1. **Clone** — runs `git svn clone <svn-path> <git-path> --stdlayout`, with optional `--authors-file` and `--preserve-empty-dirs`.
+1. **Clone** — runs `git svn clone <svn-path> <git-path> --stdlayout`, with optional `--authors-file` and `--preserve-empty-dirs`. Preserving empty directories is off by default, because git-svn's `--preserve-empty-dirs` fails the clone with `Failed to strip path` once a directory in the SVN history has lost its last file; when that happens with the option on, the error says so.
 2. **Cleanup refs** — converts the remote `git-svn` branches into local Git branches and SVN tags into Git tags. A name that is already taken gets an `svn-` prefix with a warning: a branch named like an existing branch, or a tag named like a branch (such as `branches/1.0` and `tags/1.0`), so no name is left ambiguous. A name Git does not allow, such as `branches/my feature` or `tags/release 2`, has each disallowed character replaced with `-` (`my-feature`, `release-2`), also with a warning.
 3. **Finalize** — runs `git gc --aggressive`.
 4. **Report** — exit status with the path of the new Git repository.

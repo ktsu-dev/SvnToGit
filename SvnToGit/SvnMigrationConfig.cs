@@ -25,9 +25,11 @@ public record SvnMigrationConfig
 	public string? AuthorsFile { get; init; }
 
 	/// <summary>
-	/// Whether to preserve empty directories
+	/// Whether to preserve empty directories, by passing <c>--preserve-empty-dirs</c> to <c>git svn clone</c>.
+	/// Off by default: git-svn's support for it fails the clone with <c>Failed to strip path</c> once a
+	/// directory has lost its last file and trunk has a later commit
 	/// </summary>
-	public bool PreserveEmptyDirectories { get; init; } = true;
+	public bool PreserveEmptyDirectories { get; init; }
 
 	/// <summary>
 	/// Tags to exclude from migration

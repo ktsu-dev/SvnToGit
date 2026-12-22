@@ -126,7 +126,7 @@ public class SvnToGitMigrator
 			GitCommandResult cloneResult = await CloneSvnRepositoryAsync(progress, cancellationToken).ConfigureAwait(false);
 			if (!cloneResult.Success)
 			{
-				return Failed("Cloning", cloneResult.StandardError);
+				return Failed("Cloning", ExplainCloneFailure(cloneResult.StandardError));
 			}
 
 			// git svn clone --stdlayout exits 0 having imported nothing when the URL has no top-level
@@ -174,6 +174,23 @@ public class SvnToGitMigrator
 
 	internal const string NoCommitsImportedError =
 		"No commits were imported. The repository may not use the standard trunk/branches/tags layout, or the URL points inside it (e.g. at trunk).";
+
+	/// <summary>
+	/// What git-svn writes when its <c>--preserve-empty-dirs</c> support trips over a directory that lost
+	/// its last file: it feeds a Git path back through its SVN-path stripping, so the trunk prefix is missing
+	/// </summary>
+	private const string PreserveEmptyDirsFailure = "Failed to strip path";
+
+	/// <summary>
+	/// Names <see cref="SvnMigrationConfig.PreserveEmptyDirectories"/> as the cause when the clone failed with
+	/// git-svn's own <c>--preserve-empty-dirs</c> bug, since its error points at nothing the user can change
+	/// </summary>
+	/// <param name="standardError">The clone's error output</param>
+	/// <returns>The error to report</returns>
+	private string ExplainCloneFailure(string standardError) =>
+		_config.PreserveEmptyDirectories && standardError.Contains(PreserveEmptyDirsFailure, StringComparison.Ordinal)
+			? $"{standardError.TrimEnd()}\nThis is a git-svn bug in --preserve-empty-dirs, which fails once a directory has lost its last file. Migrate again with PreserveEmptyDirectories turned off (answer no to \"Preserve empty directories?\")."
+			: standardError;
 
 	private static MigrationResult Failed(string phase, string error) =>
 		new(false, null, null)
