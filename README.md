@@ -63,7 +63,7 @@ The TUI presents four options:
 | SVN repository URL or local path | yes | An `http://`, `https://`, `svn://`, `svn+ssh://` or `file://` URL, or the directory of a local repository made by `svnadmin create`, which is passed to git-svn as a `file://` URL. A working copy from `svn checkout` is not a repository and is refused: give its repository URL instead (`svn info --show-item repos-root-url`). |
 | Git repository path | no | Defaults to `<name>-git`, where `<name>` is the last segment of the URL or path. It must not exist yet, or be an empty folder: the migration refuses a folder with anything in it, including an existing Git repository. |
 | Authors file | no | One mapping per line: `svnuser = Full Name <email@example.com>`. |
-| Preserve empty directories | no | Defaults to `yes`. |
+| Preserve empty directories | no | Defaults to `no`. git-svn's `--preserve-empty-dirs` fails the clone with `Failed to strip path` once a directory in the SVN history has lost its last file. |
 | Advanced options | no | Toggles exclude-tags / exclude-branches lists. |
 
 > Excluded tags and branches are matched by exact name. They are passed to `git svn clone` as an `--ignore-refs` pattern so they are never fetched, and the cleanup phase does not create branches or tags for them. Every other SVN tag becomes a Git tag, on the copied revision when the tag commit git-svn records changes nothing.
