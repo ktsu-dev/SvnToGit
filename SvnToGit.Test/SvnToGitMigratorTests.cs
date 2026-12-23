@@ -198,6 +198,46 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	[DataRow("~", DisplayName = "~")]
+	[DataRow("~/code/repo-git", DisplayName = "~/")]
+	[DataRow("~\\code\\repo-git", DisplayName = "~\\")]
+	public void ValidateConfiguration_GitPathStartsWithTilde_ReportsAnError(string gitPath)
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { GitRepositoryPath = gitPath }, StubRunner(failWhen: _ => false));
+
+			IReadOnlyList<string> errors = migrator.ValidateConfiguration();
+
+			Assert.HasCount(1, errors);
+			Assert.AreEqual($"Git repository path starts with ~, which is not expanded to the home directory: {gitPath}", errors[0]);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_GitPathNamedLikeATilde_IsAccepted()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { GitRepositoryPath = Path.Combine(directory, "~backup") }, StubRunner(failWhen: _ => false));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public void ValidateConfiguration_GitPathIsAnEmptyDirectory_IsAccepted()
 	{
 		string directory = CreateTempDirectory();

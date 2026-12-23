@@ -321,17 +321,17 @@ public static class SvnToGitCli
 	{
 		try
 		{
-			string svnPath = console.Ask<string>("[blue]Enter SVN repository URL or local path:[/]");
+			string svnPath = NormalizePathAnswer(console.Ask<string>("[blue]Enter SVN repository URL or local path:[/]"));
 
 			string defaultGitPath = DefaultGitPath(svnPath);
 
-			string gitPath = console.Prompt(GitPathPrompt(defaultGitPath));
+			string gitPath = NormalizePathAnswer(console.Prompt(GitPathPrompt(defaultGitPath)));
 
 			bool useAuthorsFile = console.Confirm("Do you want to use an authors file for user mapping?");
 			string? authorsFile = null;
 			if (useAuthorsFile)
 			{
-				authorsFile = console.Ask<string>("[blue]Enter authors file path:[/]");
+				authorsFile = NormalizePathAnswer(console.Ask<string>("[blue]Enter authors file path:[/]"));
 			}
 
 			bool preserveEmptyDirs = console.Confirm("Preserve empty directories?", true);
@@ -383,6 +383,36 @@ public static class SvnToGitCli
 			console.MarkupLine("[red]Invalid argument provided during configuration.[/]");
 			return null;
 		}
+	}
+
+	/// <summary>
+	/// Turns a path typed at a prompt into the path a shell would have passed on. No shell reads the
+	/// answer, so this trims whitespace and one pair of matching surrounding quotes (as Explorer's
+	/// "Copy as path" adds), expands a leading <c>~</c> to the user's profile directory, and resolves a
+	/// local path to a full one. A URL is only trimmed and unquoted.
+	/// </summary>
+	/// <param name="answer">The text the user typed</param>
+	/// <returns>The normalised path, or an empty string when nothing but quotes and whitespace was typed</returns>
+	internal static string NormalizePathAnswer(string answer)
+	{
+		string path = answer.Trim();
+
+		if (path.Length >= 2 && (path[0] is '"' or '\'') && path[^1] == path[0])
+		{
+			path = path[1..^1].Trim();
+		}
+
+		if (path.Length == 0 || path.Contains("://", StringComparison.Ordinal))
+		{
+			return path;
+		}
+
+		if (path == "~" || path.StartsWith("~/", StringComparison.Ordinal) || path.StartsWith("~\\", StringComparison.Ordinal))
+		{
+			path = Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), path[1..].TrimStart('/', '\\'));
+		}
+
+		return Path.GetFullPath(path);
 	}
 
 	/// <summary>
