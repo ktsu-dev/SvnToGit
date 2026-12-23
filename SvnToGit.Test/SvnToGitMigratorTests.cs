@@ -731,6 +731,76 @@ public class SvnToGitMigratorTests
 
 	private static readonly string[] BranchesSharingATagName = ["master", "feature"];
 
+	[TestMethod]
+	public async Task MigrateAsync_Cloning_ReportsEachRevisionGitSvnFetches()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<MigrationProgress> reports = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), (fileName, arguments, onLine, _) =>
+			{
+				string[] args = [.. arguments];
+				if (args[0] == "svn" && args[1] == "clone")
+				{
+					onLine("Initialized empty Git repository in /tmp/git/.git/");
+					onLine("\tA\ttrunk/readme.txt");
+					onLine("r1 = c281d48aa1f6e0b1e4d1b0f1c2d3e4f5a6b7c8d9 (refs/remotes/origin/trunk)");
+					onLine("W: +empty_dir: trunk/empty");
+					onLine("r2 = 36a447e0 (refs/remotes/origin/trunk)");
+					onLine("r3 = 7c470ea1 (refs/remotes/origin/feature)");
+				}
+
+				string output = args.Contains("for-each-ref") && args.Contains("refs/remotes/origin/") ? "  origin/trunk\n" : string.Empty;
+				return Task.FromResult(new ProcessResult(0, output, string.Empty));
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join("\n", result.Errors));
+			string[] fetched = [.. reports.Where(r => r.CurrentStep.StartsWith("Fetched", StringComparison.Ordinal)).Select(r => $"{r.Phase}|{r.CurrentStep}|{r.CommitsProcessed}|{r.ProgressPercentage}")];
+			Assert.AreEqual(
+				string.Join(
+					"\n",
+					"Cloning|Fetched r1 (refs/remotes/origin/trunk)|1|30",
+					"Cloning|Fetched r2 (refs/remotes/origin/trunk)|2|30",
+					"Cloning|Fetched r3 (refs/remotes/origin/feature)|3|30"),
+				string.Join("\n", fetched));
+			int firstFetch = reports.FindIndex(r => r.CurrentStep.StartsWith("Fetched", StringComparison.Ordinal));
+			int cleanup = reports.FindIndex(r => r.Phase == "Cleanup");
+			Assert.IsTrue(firstFetch < cleanup, "Fetched revisions are reported while cloning, before Cleanup starts.");
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	[DataRow("r1 = c281d48 (refs/remotes/origin/trunk)", 1L, "refs/remotes/origin/trunk")]
+	[DataRow("r12345 = 0123456789abcdef (refs/remotes/origin/tags/1.0 (beta))", 12345L, "refs/remotes/origin/tags/1.0 (beta)")]
+	public void ParseFetchedRevision_ReadsTheRevisionAndRef(string line, long revision, string gitRef)
+	{
+		Assert.AreEqual((revision, gitRef), SvnToGitMigrator.ParseFetchedRevision(line));
+	}
+
+	[TestMethod]
+	[DataRow("")]
+	[DataRow("r")]
+	[DataRow("\tA\ttrunk/readme.txt")]
+	[DataRow("W: +empty_dir: trunk/empty")]
+	[DataRow("r1 = (refs/remotes/origin/trunk)")]
+	[DataRow("r1 = XYZ (refs/remotes/origin/trunk)")]
+	[DataRow("rx = c281d48 (refs/remotes/origin/trunk)")]
+	[DataRow("r1 = c281d48 ()")]
+	[DataRow("r1 = c281d48 (refs/remotes/origin/trunk")]
+	[DataRow("Checked out HEAD:")]
+	public void ParseFetchedRevision_IgnoresOtherLines(string line)
+	{
+		Assert.IsNull(SvnToGitMigrator.ParseFetchedRevision(line));
+	}
+
 	private static SvnMigrationConfig CreateConfig(string directory) => new()
 	{
 		SvnRepositoryPath = directory,
