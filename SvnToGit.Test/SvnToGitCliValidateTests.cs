@@ -23,7 +23,7 @@ public class SvnToGitCliValidateTests
 		IReadOnlyList<string> errors = SvnToGitCli.ValidateAndReport(console, new SvnToGitMigrator(ValidConfig(), Runner(commands, gitSvnInstalled: true)));
 
 		Assert.IsEmpty(errors);
-		Assert.AreEqual(1, commands.Count(c => c == "git svn --version"), string.Join(Environment.NewLine, commands));
+		Assert.ContainsSingle(c => c == "git svn --version", commands, string.Join(Environment.NewLine, commands));
 		Assert.Contains("Configuration is valid and ready for migration!", console.Output);
 		Assert.DoesNotContain("Configuration Errors", console.Output);
 	}
@@ -38,10 +38,42 @@ public class SvnToGitCliValidateTests
 		IReadOnlyList<string> errors = SvnToGitCli.ValidateAndReport(console, new SvnToGitMigrator(ValidConfig(), Runner(commands, gitSvnInstalled: false)));
 
 		Assert.HasCount(1, errors);
-		Assert.AreEqual(1, commands.Count(c => c == "git svn --version"), string.Join(Environment.NewLine, commands));
+		Assert.ContainsSingle(c => c == "git svn --version", commands, string.Join(Environment.NewLine, commands));
 		Assert.Contains("Configuration Errors", console.Output);
 		Assert.Contains("git-svn is not available", console.Output);
 		Assert.DoesNotContain("ready for migration", console.Output);
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_InputEndsEarly_ReportsThatValidationWasCancelled()
+	{
+		using TestConsole console = new();
+		console.Interactive();
+		console.Input.PushTextWithEnter("https://svn.example.com/repo");
+
+		SvnToGitCli.ValidateConfiguration(console);
+
+		Assert.Contains("Validation cancelled.", console.Output);
+		Assert.DoesNotContain("Configuration is valid", console.Output);
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_CompleteInput_ValidatesAndShowsTheResult()
+	{
+		using TestConsole console = new();
+		console.Profile.Width = 500;
+		console.Interactive();
+		console.Input.PushTextWithEnter("https://svn.example.com/repo");
+		console.Input.PushTextWithEnter(Path.Combine(Path.GetTempPath(), $"svntogit-validate-{Guid.NewGuid():N}"));
+		console.Input.PushTextWithEnter("y"); // use an authors file
+		console.Input.PushTextWithEnter(Path.Combine(Path.GetTempPath(), $"missing-authors-{Guid.NewGuid():N}.txt"));
+		console.Input.PushKey(ConsoleKey.Enter); // preserve empty directories
+		console.Input.PushKey(ConsoleKey.Enter); // no advanced options
+
+		SvnToGitCli.ValidateConfiguration(console);
+
+		Assert.Contains("Configuration Errors", console.Output);
+		Assert.Contains("Authors file does not exist", console.Output);
 	}
 
 	private static SvnMigrationConfig ValidConfig() => new()

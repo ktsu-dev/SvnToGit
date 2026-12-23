@@ -151,7 +151,7 @@ public class SvnToGitMigratorTests
 			Assert.IsEmpty(migrator.ValidateConfiguration());
 			Assert.IsEmpty(migrator.ValidateConfiguration());
 
-			Assert.AreEqual(1, commands.Count(IsGitSvnVersion), string.Join(Environment.NewLine, commands));
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
 		}
 		finally
 		{
@@ -172,7 +172,7 @@ public class SvnToGitMigratorTests
 			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
 			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
 
-			Assert.AreEqual(1, commands.Count(IsGitSvnVersion), string.Join(Environment.NewLine, commands));
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
 		}
 		finally
 		{
@@ -194,7 +194,7 @@ public class SvnToGitMigratorTests
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
 			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
-			Assert.AreEqual(1, commands.Count(IsGitSvnVersion), string.Join(Environment.NewLine, commands));
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
 		}
 		finally
 		{
