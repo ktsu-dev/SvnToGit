@@ -43,7 +43,7 @@ public static class SvnToGitCli
 						await PerformMigration().ConfigureAwait(false);
 						break;
 					case "validate":
-						await ValidateConfiguration().ConfigureAwait(false);
+						ValidateConfiguration(AnsiConsole.Console);
 						break;
 					case "help":
 						ShowHelp();
@@ -131,46 +131,41 @@ public static class SvnToGitCli
 		await RunMigrationAsync(AnsiConsole.Console, migrator).ConfigureAwait(false);
 	}
 
-	private static async Task ValidateConfiguration()
+	/// <summary>
+	/// Asks for the migration settings, then validates them and shows the result
+	/// </summary>
+	/// <param name="console">The console to prompt and write on</param>
+	internal static void ValidateConfiguration(IAnsiConsole console)
 	{
-		AnsiConsole.Write(new Rule("[yellow]Configuration Validation[/]").RuleStyle("yellow").LeftJustified());
+		console.Write(new Rule("[yellow]Configuration Validation[/]").RuleStyle("yellow").LeftJustified());
 
-		SvnMigrationConfig? config = CollectMigrationConfiguration(AnsiConsole.Console);
+		SvnMigrationConfig? config = CollectMigrationConfiguration(console);
 
 		if (config == null)
 		{
-			AnsiConsole.MarkupLine("[red]Validation cancelled.[/]");
+			console.MarkupLine("[red]Validation cancelled.[/]");
 			return;
 		}
 
-		await AnsiConsole.Status()
+		ValidateAndReport(console, new SvnToGitMigrator(config));
+	}
+
+	/// <summary>
+	/// Validates the configuration once, behind a spinner, and shows the result in a panel
+	/// </summary>
+	/// <param name="console">The console to write to</param>
+	/// <param name="migrator">The migrator whose configuration is validated</param>
+	/// <returns>The validation errors, empty if the configuration is valid</returns>
+	internal static IReadOnlyList<string> ValidateAndReport(IAnsiConsole console, SvnToGitMigrator migrator)
+	{
+		IReadOnlyList<string> validationErrors = console.Status()
 			.Spinner(Spinner.Known.Star)
 			.SpinnerStyle(Style.Parse("green"))
-			.StartAsync("Validating configuration...", async ctx =>
-			{
-				await Task.Delay(1000).ConfigureAwait(false); // Simulate validation time
-
-				SvnToGitMigrator migrator = new(config);
-				IReadOnlyList<string> errors = migrator.ValidateConfiguration();
-
-				if (errors.Count == 0)
-				{
-					ctx.Status("Configuration is valid ✅");
-					await Task.Delay(500).ConfigureAwait(false);
-				}
-				else
-				{
-					ctx.Status("Configuration has errors ❌");
-					await Task.Delay(500).ConfigureAwait(false);
-				}
-			}).ConfigureAwait(false);
-
-		SvnToGitMigrator migrator2 = new(config);
-		IReadOnlyList<string> validationErrors = migrator2.ValidateConfiguration();
+			.Start("Validating configuration...", _ => migrator.ValidateConfiguration());
 
 		if (validationErrors.Count == 0)
 		{
-			AnsiConsole.Write(
+			console.Write(
 				new Panel("[green]✅ Configuration is valid and ready for migration![/]")
 					.Border(BoxBorder.Rounded)
 					.BorderColor(Color.Green));
@@ -183,8 +178,10 @@ public static class SvnToGitCli
 				.BorderColor(Color.Red)
 				.Header("[red]❌ Configuration Errors[/]");
 
-			AnsiConsole.Write(errorPanel);
+			console.Write(errorPanel);
 		}
+
+		return validationErrors;
 	}
 
 	// Paths, URLs and git output are escaped wherever they reach markup, because Spectre.Console reads any

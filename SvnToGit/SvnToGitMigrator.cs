@@ -16,6 +16,10 @@ public class SvnToGitMigrator
 	private readonly Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> _runCommand;
 	private readonly Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> _runStreamingCommand;
 
+	// Starting git-svn loads Perl, which is slow on Windows, and validation runs again at the start of
+	// MigrateAsync, so each migrator asks git-svn whether it is installed only once
+	private bool? _gitSvnAvailable;
+
 	/// <summary>
 	/// Initializes a new instance of the <see cref="SvnToGitMigrator"/> class
 	/// </summary>
@@ -54,6 +58,7 @@ public class SvnToGitMigrator
 	/// Validates the migration configuration
 	/// </summary>
 	/// <returns>List of validation errors, empty if valid</returns>
+	/// <remarks>Whether git-svn is installed is checked on the first call only, and remembered for this migrator.</remarks>
 	public IReadOnlyList<string> ValidateConfiguration()
 	{
 		List<string> errors = [];
@@ -104,7 +109,7 @@ public class SvnToGitMigrator
 		}
 
 		// Check if git-svn is available
-		if (!IsGitSvnAvailable())
+		if (!(_gitSvnAvailable ??= IsGitSvnAvailable()))
 		{
 			errors.Add("git-svn is not available. Please install Git with SVN support");
 		}

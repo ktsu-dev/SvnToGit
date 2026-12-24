@@ -214,6 +214,70 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public void ValidateConfiguration_CalledTwice_StartsGitSvnOnce()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_GitSvnMissing_IsReportedOnEveryCallFromOneCheck()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: args => args is ["svn", "--version"], commands));
+
+			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
+			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
+
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_AfterValidateConfiguration_StartsGitSvnOnce()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public void ValidateConfiguration_GitPathIsAnExistingFile_ReportsAnError()
 	{
 		string directory = CreateTempDirectory();
@@ -1065,6 +1129,8 @@ public class SvnToGitMigratorTests
 	{
 		Assert.IsNull(SvnToGitMigrator.ParseFetchedRevision(line));
 	}
+
+	private static bool IsGitSvnVersion(string command) => command.StartsWith("git svn --version", StringComparison.Ordinal);
 
 	private static SvnMigrationConfig CreateConfig(string directory) => new()
 	{
