@@ -243,4 +243,75 @@ public class SvnRepositoryUrlTests
 
 		Assert.AreEqual(expected, SvnToGitCli.DefaultGitPath(".."));
 	}
+
+	[TestMethod]
+	public void ValidateConfiguration_AuthorsFileWithByteOrderMark_ReportsIt()
+	{
+		string authorsFile = WriteAuthorsFile([0xEF, 0xBB, 0xBF, .. "root = Root User <root@example.com>\n"u8]);
+
+		try
+		{
+			IReadOnlyList<string> errors = ValidateWithAuthorsFile(authorsFile);
+
+			string error = errors.Single(e => e.StartsWith("Authors file", StringComparison.Ordinal));
+			Assert.Contains("byte order mark", error);
+			Assert.Contains(authorsFile, error);
+		}
+		finally
+		{
+			File.Delete(authorsFile);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_AuthorsFileWithMalformedLine_ReportsItsLineNumber()
+	{
+		string authorsFile = WriteAuthorsFile("# mappings\n\nalice = Alice A <alice@example.com>\r\nroot = Root User root@example.com\n(no author) = Nobody <nobody@example.com>\n"u8.ToArray());
+
+		try
+		{
+			IReadOnlyList<string> errors = ValidateWithAuthorsFile(authorsFile);
+
+			string[] authorsErrors = [.. errors.Where(e => e.StartsWith("Authors file", StringComparison.Ordinal))];
+			Assert.HasCount(1, authorsErrors, string.Join(Environment.NewLine, errors));
+			Assert.Contains("line 4", authorsErrors[0]);
+			Assert.Contains("root = Root User root@example.com", authorsErrors[0]);
+		}
+		finally
+		{
+			File.Delete(authorsFile);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_WellFormedAuthorsFile_ReportsNoAuthorsError()
+	{
+		string authorsFile = WriteAuthorsFile("alice = Alice A <alice@example.com>\n(no author) = Nobody <nobody@example.com>\n"u8.ToArray());
+
+		try
+		{
+			IReadOnlyList<string> errors = ValidateWithAuthorsFile(authorsFile);
+
+			Assert.IsFalse(errors.Any(e => e.StartsWith("Authors file", StringComparison.Ordinal)), string.Join(Environment.NewLine, errors));
+		}
+		finally
+		{
+			File.Delete(authorsFile);
+		}
+	}
+
+	private static string WriteAuthorsFile(byte[] content)
+	{
+		string path = Path.Combine(Path.GetTempPath(), $"authors-{Guid.NewGuid():N}.txt");
+		File.WriteAllBytes(path, content);
+		return path;
+	}
+
+	private static IReadOnlyList<string> ValidateWithAuthorsFile(string authorsFile) =>
+		new SvnToGitMigrator(new SvnMigrationConfig
+		{
+			SvnRepositoryPath = "https://svn.example.com/repos/project",
+			GitRepositoryPath = Path.Combine(Path.GetTempPath(), "project-git"),
+			AuthorsFile = authorsFile,
+		}).ValidateConfiguration();
 }

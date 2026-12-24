@@ -3,6 +3,7 @@
 namespace ktsu.SvnToGit.Core;
 
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -13,6 +14,7 @@ public class SvnToGitMigrator
 {
 	private readonly SvnMigrationConfig _config;
 	private readonly Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> _runCommand;
+	private readonly Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> _runStreamingCommand;
 
 	// Starting git-svn loads Perl, which is slow on Windows, and validation runs again at the start of
 	// MigrateAsync, so each migrator asks git-svn whether it is installed only once
@@ -23,7 +25,7 @@ public class SvnToGitMigrator
 	/// </summary>
 	/// <param name="config">Migration configuration</param>
 	public SvnToGitMigrator(SvnMigrationConfig config)
-		: this(config, ProcessRunner.RunCommandAsync)
+		: this(config, (fileName, arguments, onLine, cancellationToken) => ProcessRunner.RunCommandAsync(fileName, arguments, onLine, cancellationToken))
 	{
 	}
 
@@ -34,9 +36,22 @@ public class SvnToGitMigrator
 	/// <param name="config">Migration configuration</param>
 	/// <param name="runCommand">Runs an executable with the given arguments</param>
 	internal SvnToGitMigrator(SvnMigrationConfig config, Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> runCommand)
+		: this(config, (fileName, arguments, _, cancellationToken) => runCommand(fileName, arguments, cancellationToken))
+	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="SvnToGitMigrator"/> class with a command runner that
+	/// hands each line of standard output to a callback as it arrives, which the clone uses to report
+	/// the revisions git-svn has fetched
+	/// </summary>
+	/// <param name="config">Migration configuration</param>
+	/// <param name="runCommand">Runs an executable with the given arguments, reporting each line of its standard output</param>
+	internal SvnToGitMigrator(SvnMigrationConfig config, Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> runCommand)
 	{
 		_config = config;
-		_runCommand = runCommand;
+		_runStreamingCommand = runCommand;
+		_runCommand = (fileName, arguments, cancellationToken) => runCommand(fileName, arguments, static _ => { }, cancellationToken);
 	}
 
 	/// <summary>
@@ -65,6 +80,11 @@ public class SvnToGitMigrator
 		{
 			errors.Add("Git repository path is required");
 		}
+		else if (StartsWithLiteralTilde(_config.GitRepositoryPath))
+		{
+			// Nothing expands ~ here: the directory would be created as a folder named "~" under the working directory
+			errors.Add($"Git repository path starts with ~, which is not expanded to the home directory: {_config.GitRepositoryPath}");
+		}
 		else if (File.Exists(_config.GitRepositoryPath))
 		{
 			errors.Add($"Git repository path is an existing file, not a directory: {_config.GitRepositoryPath}");
@@ -76,9 +96,16 @@ public class SvnToGitMigrator
 			errors.Add($"Git repository path must not exist or must be an empty directory: {_config.GitRepositoryPath}");
 		}
 
-		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile) && !File.Exists(_config.AuthorsFile))
+		if (_config.AuthorsFile is { } authorsFile && !string.IsNullOrWhiteSpace(authorsFile))
 		{
-			errors.Add($"Authors file does not exist: {_config.AuthorsFile}");
+			if (!File.Exists(authorsFile))
+			{
+				errors.Add($"Authors file does not exist: {authorsFile}");
+			}
+			else
+			{
+				errors.AddRange(AuthorsFileProblems(authorsFile));
+			}
 		}
 
 		// Check if git-svn is available
@@ -88,6 +115,72 @@ public class SvnToGitMigrator
 		}
 
 		return errors.AsReadOnly();
+	}
+
+	private static bool StartsWithLiteralTilde(string path) =>
+		path == "~" || path.StartsWith("~/", StringComparison.Ordinal) || path.StartsWith("~\\", StringComparison.Ordinal);
+
+	/// <summary>
+	/// Reads an authors file the way git-svn will, and reports what it would silently ignore: a UTF-8 byte
+	/// order mark, which becomes part of the first user name, and any line that isn't <c>svnuser = Full Name &lt;email&gt;</c>
+	/// </summary>
+	/// <param name="authorsFile">The authors file, which exists</param>
+	/// <returns>One error for each problem, naming the line it is on</returns>
+	internal static IEnumerable<string> AuthorsFileProblems(string authorsFile)
+	{
+		byte[] content;
+		try
+		{
+			content = File.ReadAllBytes(authorsFile);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			return [$"Authors file could not be read: {authorsFile}: {ex.Message}"];
+		}
+
+		List<string> problems = [];
+		const int utf8BomLength = 3;
+		bool hasBom = content.Length >= utf8BomLength && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF;
+		if (hasBom)
+		{
+			problems.Add($"Authors file starts with a UTF-8 byte order mark, which git-svn reads as part of the first user name. Save it as UTF-8 without a BOM: {authorsFile}");
+		}
+
+		int start = hasBom ? utf8BomLength : 0;
+		string[] lines = Encoding.UTF8.GetString(content, start, content.Length - start).Split('\n');
+		for (int i = 0; i < lines.Length; i++)
+		{
+			string line = lines[i].TrimEnd('\r');
+			string trimmed = line.Trim();
+			if (trimmed.Length > 0 && trimmed[0] != '#' && !IsAuthorsFileMapping(trimmed))
+			{
+				problems.Add($"Authors file line {i + 1} is not in the form svnuser = Full Name <email>, so git-svn would ignore it: {line}");
+			}
+		}
+
+		return problems;
+	}
+
+	/// <summary>
+	/// Whether a line is in the form git-svn's <c>load_authors</c> accepts,
+	/// <c>^\s*([^=]+?)\s*=\s*(.+?)\s*&lt;(.*)&gt;\s*$</c>. It drops every other line without a word, then
+	/// aborts the clone at the first commit whose author it has no mapping for, which can be hours in
+	/// </summary>
+	/// <param name="line">The line, without surrounding whitespace</param>
+	/// <returns>True if git-svn would read a mapping from the line</returns>
+	internal static bool IsAuthorsFileMapping(string line)
+	{
+		int equals = line.IndexOf('=');
+		if (equals <= 0 || line[..equals].Trim().Length == 0)
+		{
+			return false;
+		}
+
+		string identity = line[(equals + 1)..].Trim();
+		int emailStart = identity.IndexOf('<');
+		return identity.Length > 0 && identity[^1] == '>'
+			&& emailStart > 0
+			&& identity[..emailStart].Trim().Length > 0;
 	}
 
 	/// <summary>
@@ -148,7 +241,7 @@ public class SvnToGitMigrator
 			GitCommandResult cleanupResult = await CleanupGitSvnReferencesAsync(warnings, progress, cancellationToken).ConfigureAwait(false);
 			if (!cleanupResult.Success)
 			{
-				return Failed("Cleanup", cleanupResult.StandardError);
+				return Failed("Cleanup", cleanupResult.StandardError, warnings);
 			}
 
 			// Phase 4: Finalization
@@ -180,10 +273,20 @@ public class SvnToGitMigrator
 	internal const string NoCommitsImportedError =
 		"No commits were imported. The repository may not use the standard trunk/branches/tags layout, or the URL points inside it (e.g. at trunk).";
 
-	private static MigrationResult Failed(string phase, string error) =>
+	/// <summary>
+	/// The result of a migration that failed in <paramref name="phase"/>
+	/// </summary>
+	/// <param name="phase">The phase that failed</param>
+	/// <param name="error">Why it failed</param>
+	/// <param name="warnings">
+	/// The warnings collected before the failure, such as a branch renamed during Cleanup, which explain what
+	/// the half-converted repository left on disk holds
+	/// </param>
+	private static MigrationResult Failed(string phase, string error, IEnumerable<string>? warnings = null) =>
 		new(false, null, null)
 		{
-			Errors = [$"{phase} failed: {error}"]
+			Errors = [$"{phase} failed: {error}"],
+			Warnings = [.. warnings ?? []]
 		};
 
 	private bool IsGitSvnAvailable()
@@ -218,18 +321,35 @@ public class SvnToGitMigrator
 
 	private async Task<GitCommandResult> CloneSvnRepositoryAsync(IProgress<MigrationProgress>? progress, CancellationToken cancellationToken)
 	{
+		// git svn clone reads svn.<option> from git config for every option it isn't given on the command line:
+		// from the global and system config, and from a .git in its current directory. So run it from the new
+		// repository's own directory, which Initialization made and validation found empty, and settle every
+		// option the migration depends on. --prefix sets where the refs Cleanup converts are written, and -c,
+		// which outranks every config file, keeps trunk checked out and uses only the authors file chosen here.
+		// An empty value is what git-svn reads as unset.
+		string gitRepositoryPath = Path.GetFullPath(_config.GitRepositoryPath);
 		List<string> gitSvnArgs =
 		[
+			"-C",
+			gitRepositoryPath,
+			"-c",
+			"svn.noCheckout=false",
+			"-c",
+			"svn.authorsFile=",
+			"-c",
+			"svn.authorsProg=",
 			"svn",
 			"clone",
 			ResolveSvnUrl(_config.SvnRepositoryPath) ?? _config.SvnRepositoryPath,
-			_config.GitRepositoryPath,
-			"--stdlayout"
+			gitRepositoryPath,
+			"--stdlayout",
+			$"--prefix={GitSvnRemotePrefix}"
 		];
 
 		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile))
 		{
-			gitSvnArgs.Add($"--authors-file={_config.AuthorsFile}");
+			// Resolved here, because git-svn runs from the new repository's directory, not the caller's
+			gitSvnArgs.Add($"--authors-file={Path.GetFullPath(_config.AuthorsFile)}");
 		}
 
 		if (_config.PreserveEmptyDirectories)
@@ -243,8 +363,54 @@ public class SvnToGitMigrator
 			gitSvnArgs.Add($"--ignore-refs={ignoreRefs}");
 		}
 
-		return await RunGitCommandAsync(gitSvnArgs, progress, cancellationToken).ConfigureAwait(false);
+		// git-svn writes a line per revision it fetches. The clone is nearly the whole migration and can
+		// take hours, so report each one; otherwise a slow clone and a hung one look the same
+		int fetched = 0;
+		void OnCloneOutput(string line)
+		{
+			if (progress is not null && ParseFetchedRevision(line) is (long revision, string gitRef))
+			{
+				fetched++;
+				progress.Report(new MigrationProgress("Cloning", $"Fetched r{revision} ({gitRef})", 30, fetched, default));
+			}
+		}
+
+		return await RunGitCommandAsync(gitSvnArgs, progress, cancellationToken, OnCloneOutput).ConfigureAwait(false);
 	}
+
+	/// <summary>
+	/// Reads the revision and ref from a line git-svn writes as it fetches, such as
+	/// <c>r3 = 7c470ea... (refs/remotes/origin/trunk)</c>
+	/// </summary>
+	/// <param name="line">A line of <c>git svn clone</c>'s standard output</param>
+	/// <returns>The revision and ref, or <see langword="null"/> when the line reports no fetched revision</returns>
+	internal static (long Revision, string GitRef)? ParseFetchedRevision(string line)
+	{
+		Ensure.NotNull(line);
+
+		// r<digits> = <hex sha> (<ref>)
+		int equals = line.IndexOf(" = ", StringComparison.Ordinal);
+		int open = equals < 0 ? -1 : line.IndexOf(" (", equals + 3, StringComparison.Ordinal);
+		if (line.Length == 0 || line[0] != 'r' || equals < 2 || open < 0 || line[^1] != ')')
+		{
+			return null;
+		}
+
+		string number = line[1..equals];
+		string sha = line[(equals + 3)..open];
+		string gitRef = line[(open + 2)..^1];
+
+		return number.All(IsAsciiDigit)
+			&& sha.Length > 0 && sha.All(IsLowerHexDigit)
+			&& gitRef.Length > 0
+			&& long.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out long revision)
+			? (revision, gitRef)
+			: null;
+	}
+
+	private static bool IsAsciiDigit(char c) => c is >= '0' and <= '9';
+
+	private static bool IsLowerHexDigit(char c) => IsAsciiDigit(c) || c is >= 'a' and <= 'f';
 
 	private async Task<GitCommandResult> CleanupGitSvnReferencesAsync(List<string> warnings, IProgress<MigrationProgress>? progress, CancellationToken cancellationToken)
 	{
@@ -260,9 +426,7 @@ public class SvnToGitMigrator
 		// Compared without case, because on NTFS and APFS refs/heads/Master is the same file as
 		// refs/heads/master, and a clone of the result there could not hold both
 		HashSet<string> takenBranchNames = new(
-			localBranchesResult.StandardOutput
-				.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-				.Select(line => line.Trim()),
+			RefLines(localBranchesResult.StandardOutput),
 			StringComparer.OrdinalIgnoreCase);
 
 		// Convert remote branches to local branches. List them with plumbing, because git branch -r follows
@@ -278,9 +442,7 @@ public class SvnToGitMigrator
 		// Parse remote refs. Trunk is already the checked-out branch, and is matched exactly, so a branch
 		// whose name merely contains "trunk" is still migrated. The clone is always --stdlayout, so an
 		// origin/git-svn ref here is a real SVN branch named git-svn, and is migrated like any other.
-		List<string> remoteRefs = [.. result.StandardOutput
-			.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-			.Select(line => line.Trim())
+		List<string> remoteRefs = [.. RefLines(result.StandardOutput)
 			.Where(line => line.StartsWith(GitSvnRemotePrefix, StringComparison.Ordinal))
 			.Where(line => line is not TrunkRemoteRef)
 			.Where(line => !IsExcludedRemoteRef(line))];
@@ -454,9 +616,7 @@ public class SvnToGitMigrator
 	{
 		// An SVN tag is a copy, which git-svn records as a commit on top of the copied revision. When
 		// that commit changes nothing, tag the revision it copied, as the usual git-svn idiom does.
-		string target = await IsEmptyCopyCommitAsync(remoteRef, cancellationToken).ConfigureAwait(false)
-			? $"{remoteRef}^"
-			: remoteRef;
+		string target = await EmptyCopySourceAsync(remoteRef, cancellationToken).ConfigureAwait(false) ?? remoteRef;
 
 		// Override tag.gpgSign, which turns a plain `git tag` into a signed annotated tag that needs a message
 		List<string> createTagArgs = ["-c", "tag.gpgSign=false", "-C", _config.GitRepositoryPath, "tag", tagName, target];
@@ -467,20 +627,48 @@ public class SvnToGitMigrator
 	}
 
 	/// <summary>
-	/// Whether <paramref name="commitRef"/> has a parent with the same tree, meaning the commit only
-	/// records the SVN copy and adds no change of its own
+	/// The parent of <paramref name="commitRef"/> with the same tree, meaning the commit only records the
+	/// SVN copy of that parent and adds no change of its own, or <see langword="null"/> when there is none
 	/// </summary>
-	private async Task<bool> IsEmptyCopyCommitAsync(string commitRef, CancellationToken cancellationToken)
+	/// <remarks>
+	/// A tag that was deleted and copied again is recorded as a merge whose first parent is the deleted
+	/// tag's commit and whose later parent is the revision it was copied from, so a later parent is
+	/// preferred: the first parent would pull the deleted tag's history into the tag.
+	/// </remarks>
+	private async Task<string?> EmptyCopySourceAsync(string commitRef, CancellationToken cancellationToken)
 	{
-		// Asked directly rather than through RunGitCommandAsync: a commit with no parent makes this fail,
-		// which is an answer, not an error to report
-		ProcessResult trees = await _runCommand(
+		// Asked directly rather than through RunGitCommandAsync: a failure here is an answer, not an error to report
+		ProcessResult commit = await _runCommand(
 			"git",
-			["-C", _config.GitRepositoryPath, "rev-parse", $"{commitRef}^{{tree}}", $"{commitRef}^^{{tree}}"],
+			["-C", _config.GitRepositoryPath, "log", "-1", "--format=%T%n%P", commitRef],
 			cancellationToken).ConfigureAwait(false);
 
-		string[] lines = trees.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-		return trees.ExitCode == 0 && lines.Length == 2 && lines[0].Trim() == lines[1].Trim();
+		string[] lines = [.. commit.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)];
+		if (commit.ExitCode != 0 || lines.Length != 2)
+		{
+			return null;
+		}
+
+		string tree = lines[0];
+		string[] parents = lines[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+		ProcessResult parentTrees = await _runCommand(
+			"git",
+			["-C", _config.GitRepositoryPath, "log", "--no-walk=unsorted", "--format=%H %T", .. parents],
+			cancellationToken).ConfigureAwait(false);
+
+		if (parentTrees.ExitCode != 0)
+		{
+			return null;
+		}
+
+		string[] matching = [.. parentTrees.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)
+			.Select(line => line.Split(' '))
+			.Where(fields => fields.Length == 2 && fields[1] == tree)
+			.Select(fields => fields[0])];
+
+		return matching.Length == 0
+			? null
+			: matching.FirstOrDefault(parent => parent != parents[0]) ?? matching[0];
 	}
 
 	/// <summary>
@@ -508,15 +696,21 @@ public class SvnToGitMigrator
 	private async Task<GitCommandResult> RunGitCommandAsync(
 		IEnumerable<string> arguments,
 		IProgress<MigrationProgress>? progress,
-		CancellationToken cancellationToken)
+		CancellationToken cancellationToken,
+		Action<string>? onOutputLine = null)
 	{
 		try
 		{
-			ProcessResult result = await _runCommand("git", arguments, cancellationToken).ConfigureAwait(false);
+			ProcessResult result = onOutputLine is null
+				? await _runCommand("git", arguments, cancellationToken).ConfigureAwait(false)
+				: await _runStreamingCommand("git", arguments, onOutputLine, cancellationToken).ConfigureAwait(false);
 
 			if (result.ExitCode != 0)
 			{
-				progress?.Report(new MigrationProgress("Error", $"Git command failed: {result.StandardError}", 0, default, default)
+				// git svn writes its routine chatter to stderr too, so report only the part that explains the failure.
+				// The progress report keeps the full stderr for diagnostics.
+				string error = SummarizeGitError(result.StandardError);
+				progress?.Report(new MigrationProgress("Error", $"Git command failed: {FirstLine(error)}", 0, default, default)
 				{
 					Errors = [result.StandardError]
 				});
@@ -525,7 +719,7 @@ public class SvnToGitMigrator
 				{
 					Success = false,
 					StandardOutput = result.StandardOutput,
-					StandardError = result.StandardError
+					StandardError = error
 				};
 			}
 
@@ -581,6 +775,59 @@ public class SvnToGitMigrator
 	}
 
 	/// <summary>
+	/// The number of trailing stderr lines reported when a failed git command printed no
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line
+	/// </summary>
+	internal const int FallbackErrorLineCount = 5;
+
+	/// <summary>
+	/// Reduces a failed git command's stderr to the lines that explain the failure: those from the first
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line onward, or the last few lines when there is none.
+	/// <c>hint:</c> lines and git-svn's branch-following progress are left out either way.
+	/// </summary>
+	/// <param name="standardError">Everything the command wrote to stderr</param>
+	/// <returns>The lines to report, joined with newlines</returns>
+	internal static string SummarizeGitError(string standardError)
+	{
+		string[] lines = [.. standardError
+			.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Trim().Length > 0 && !IsGitChatter(line))];
+
+		int first = Array.FindIndex(lines, IsGitErrorLine);
+		IEnumerable<string> reported = first >= 0
+			? lines.Skip(first)
+			: lines.Skip(Math.Max(0, lines.Length - FallbackErrorLineCount));
+
+		string summary = string.Join("\n", reported);
+		return summary.Length > 0 ? summary : standardError.Trim();
+	}
+
+	private static bool IsGitErrorLine(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("error:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("ERROR", StringComparison.Ordinal);
+	}
+
+	private static bool IsGitChatter(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("hint:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found possible branch point:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found branch parent:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Following parent with do_switch", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Successfully followed parent", StringComparison.Ordinal);
+	}
+
+	private static string FirstLine(string text)
+	{
+		int newline = text.IndexOf('\n', StringComparison.Ordinal);
+		return newline < 0 ? text : text[..newline];
+	}
+
+	/// <summary>
 	/// Builds the Perl regular expression that <c>git svn clone --ignore-refs</c> matches against the
 	/// remote refs it would create, so excluded branches and tags are never fetched
 	/// </summary>
@@ -611,6 +858,20 @@ public class SvnToGitMigrator
 			: ExclusionNames(_config.ExcludeBranches).Contains(name, StringComparer.Ordinal);
 	}
 
+	/// <summary>
+	/// Splits <c>git for-each-ref --format</c> output into its ref names, one per line
+	/// </summary>
+	/// <remarks>
+	/// Only the line terminator is removed. <see cref="string.Trim()"/> would also strip a no-break or
+	/// ideographic space that ends an SVN name, which git-svn leaves unescaped in the ref name, and the
+	/// trimmed name would then name a ref that does not exist.
+	/// </remarks>
+	/// <param name="output">The command's standard output</param>
+	internal static IEnumerable<string> RefLines(string output) =>
+		output.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Length > 0);
+
 	private static bool IsTagRef(string remoteRef) =>
 		remoteRef[GitSvnRemotePrefix.Length..].StartsWith(TagsPrefix, StringComparison.Ordinal);
 
@@ -623,6 +884,8 @@ public class SvnToGitMigrator
 	private const string GitSvnRemotePrefix = "origin/";
 
 	private const string RemoteRefsNamespace = "refs/remotes/" + GitSvnRemotePrefix;
+
+	private static readonly char[] LineBreaks = ['\r', '\n'];
 
 	private const string TagsPrefix = "tags/";
 
