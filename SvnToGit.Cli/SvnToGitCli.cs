@@ -243,16 +243,29 @@ public static class SvnToGitCli
 				ProgressTask task = ctx.AddTask("[green]Migrating repository[/]");
 				task.MaxValue = 100;
 
-				Progress<MigrationProgress> progress = new(p =>
-				{
-					task.Value = p.ProgressPercentage;
-					task.Description = ProgressDescription(p);
-				});
-
-				MigrationResult result = await migrator.MigrateAsync(progress).ConfigureAwait(false);
+				MigrationResult result = await migrator.MigrateAsync(TaskProgress(task)).ConfigureAwait(false);
 				ReportResult(console, task, result);
 			}).ConfigureAwait(false);
 	}
+
+	/// <summary>
+	/// Returns a progress handler that updates <paramref name="task"/> on the reporting thread, before
+	/// <see cref="IProgress{T}.Report"/> returns
+	/// </summary>
+	/// <remarks>
+	/// <see cref="Progress{T}"/> would post each report to the thread pool, as a console app has no
+	/// synchronization context, so reports could run out of order, and after <see cref="ReportResult"/>
+	/// had written the outcome. The bar never moves back: the library reports an error at 0%, and the
+	/// bar should stay where the migration failed.
+	/// </remarks>
+	/// <param name="task">The migration's progress task</param>
+	/// <returns>The progress handler</returns>
+	internal static IProgress<MigrationProgress> TaskProgress(ProgressTask task) =>
+		new InlineProgress<MigrationProgress>(p =>
+		{
+			task.Value = Math.Max(task.Value, p.ProgressPercentage);
+			task.Description = ProgressDescription(p);
+		});
 
 	/// <summary>
 	/// Shows the outcome of a migration on the console and in the progress task's description
@@ -264,6 +277,7 @@ public static class SvnToGitCli
 	{
 		if (result.Success)
 		{
+			task.Value = task.MaxValue;
 			task.Description = "[green]Migration completed successfully![/]";
 			console.MarkupLine(SuccessLine(result.GitRepositoryPath));
 		}
@@ -273,6 +287,8 @@ public static class SvnToGitCli
 			console.MarkupLine("[red]❌ Migration failed with the following errors:[/]");
 			WriteErrors(console, result.Errors);
 		}
+
+		task.StopTask();
 
 		// A warning is something the library chose not to fail the migration over, such as a git gc that left
 		// the repository unoptimized, so it is shown whichever way the migration went
@@ -466,4 +482,14 @@ public static class SvnToGitCli
 
 		AnsiConsole.Write(helpPanel);
 	}
+}
+
+/// <summary>
+/// An <see cref="IProgress{T}"/> that runs its handler on the reporting thread
+/// </summary>
+/// <typeparam name="T">The type of progress value</typeparam>
+/// <param name="report">The handler</param>
+internal sealed class InlineProgress<T>(Action<T> report) : IProgress<T>
+{
+	public void Report(T value) => report(value);
 }
