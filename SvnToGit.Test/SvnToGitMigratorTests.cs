@@ -46,6 +46,81 @@ public class SvnToGitMigratorTests
 		}
 	}
 
+	private const string GitSvnCloneFailureStderr =
+		"hint: Using 'master' as the name for the initial branch. This default branch name\n" +
+		"hint: is subject to change. To configure the initial branch name to use in all\n" +
+		"hint:\n" +
+		"hint: \tgit config --global init.defaultBranch <name>\n" +
+		"Found possible branch point: file:///srv/svn/trunk => file:///srv/svn/branches/feature, 2\n" +
+		"Found branch parent: (refs/remotes/origin/feature) 36a447e0c2b1\n" +
+		"Following parent with do_switch\n" +
+		"Successfully followed parent\n" +
+		"r3 = 1b2c3d4e5f (refs/remotes/origin/feature)\n" +
+		"error: Untracked working tree file 'a.txt' would be overwritten by merge.\n" +
+		"read-tree -m -u -v HEAD HEAD: command returned error: 128\n";
+
+	[TestMethod]
+	public async Task MigrateAsync_CloneFailsWithGitSvnChatter_ReportsOnlyTheErrorLines()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<MigrationProgress> reports = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), (_, arguments, _) =>
+			{
+				string[] args = [.. arguments];
+				return Task.FromResult(args[0] == "svn" && args[1] == "clone"
+					? new ProcessResult(1, string.Empty, GitSvnCloneFailureStderr)
+					: new ProcessResult(0, string.Empty, string.Empty));
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.Contains("Cloning failed", result.Errors[0]);
+			Assert.Contains("error: Untracked working tree file 'a.txt' would be overwritten by merge.", result.Errors[0]);
+			Assert.Contains("read-tree -m -u -v HEAD HEAD: command returned error: 128", result.Errors[0]);
+			Assert.DoesNotContain("hint:", result.Errors[0]);
+			Assert.DoesNotContain("Successfully followed parent", result.Errors[0]);
+			Assert.DoesNotContain("Found possible branch point", result.Errors[0]);
+
+			MigrationProgress error = reports.Single(r => r.Phase == "Error");
+			Assert.DoesNotContain("\n", error.CurrentStep);
+			Assert.Contains("error: Untracked working tree file 'a.txt'", error.CurrentStep);
+			Assert.AreEqual(GitSvnCloneFailureStderr, error.Errors[0], "The progress report keeps the full stderr for diagnostics");
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_WithoutAnErrorLine_KeepsTheLastLinesWithoutChatter()
+	{
+		string stderr = "hint: one\nline 1\nline 2\nSuccessfully followed parent\nline 3\nline 4\nline 5\nline 6\n";
+
+		string summary = SvnToGitMigrator.SummarizeGitError(stderr);
+
+		Assert.AreEqual("line 2\nline 3\nline 4\nline 5\nline 6", summary);
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_FatalLine_StartsTheSummary()
+	{
+		string summary = SvnToGitMigrator.SummarizeGitError("Initialized empty Git repository in /x/.git/\r\nfatal: unable to access 'https://svn/': Could not resolve host\r\n");
+
+		Assert.AreEqual("fatal: unable to access 'https://svn/': Could not resolve host", summary);
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_OnlyChatter_ReturnsTheWholeStderr()
+	{
+		Assert.AreEqual("hint: nothing else", SvnToGitMigrator.SummarizeGitError("hint: nothing else\n"));
+	}
+
 	[TestMethod]
 	public async Task MigrateAsync_CloneFails_DoesNotRunLaterPhasesOrReportCompletion()
 	{
