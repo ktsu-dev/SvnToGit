@@ -143,7 +143,7 @@ public class SvnToGitMigrator
 			GitCommandResult cleanupResult = await CleanupGitSvnReferencesAsync(warnings, progress, cancellationToken).ConfigureAwait(false);
 			if (!cleanupResult.Success)
 			{
-				return Failed("Cleanup", cleanupResult.StandardError);
+				return Failed("Cleanup", cleanupResult.StandardError, warnings);
 			}
 
 			// Phase 4: Finalization
@@ -175,10 +175,20 @@ public class SvnToGitMigrator
 	internal const string NoCommitsImportedError =
 		"No commits were imported. The repository may not use the standard trunk/branches/tags layout, or the URL points inside it (e.g. at trunk).";
 
-	private static MigrationResult Failed(string phase, string error) =>
+	/// <summary>
+	/// The result of a migration that failed in <paramref name="phase"/>
+	/// </summary>
+	/// <param name="phase">The phase that failed</param>
+	/// <param name="error">Why it failed</param>
+	/// <param name="warnings">
+	/// The warnings collected before the failure, such as a branch renamed during Cleanup, which explain what
+	/// the half-converted repository left on disk holds
+	/// </param>
+	private static MigrationResult Failed(string phase, string error, IEnumerable<string>? warnings = null) =>
 		new(false, null, null)
 		{
-			Errors = [$"{phase} failed: {error}"]
+			Errors = [$"{phase} failed: {error}"],
+			Warnings = [.. warnings ?? []]
 		};
 
 	private bool IsGitSvnAvailable()
