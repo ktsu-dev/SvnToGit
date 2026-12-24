@@ -3,6 +3,7 @@
 namespace ktsu.SvnToGit.Core;
 
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -13,13 +14,14 @@ public class SvnToGitMigrator
 {
 	private readonly SvnMigrationConfig _config;
 	private readonly Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> _runCommand;
+	private readonly Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> _runStreamingCommand;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="SvnToGitMigrator"/> class
 	/// </summary>
 	/// <param name="config">Migration configuration</param>
 	public SvnToGitMigrator(SvnMigrationConfig config)
-		: this(config, ProcessRunner.RunCommandAsync)
+		: this(config, (fileName, arguments, onLine, cancellationToken) => ProcessRunner.RunCommandAsync(fileName, arguments, onLine, cancellationToken))
 	{
 	}
 
@@ -30,9 +32,22 @@ public class SvnToGitMigrator
 	/// <param name="config">Migration configuration</param>
 	/// <param name="runCommand">Runs an executable with the given arguments</param>
 	internal SvnToGitMigrator(SvnMigrationConfig config, Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> runCommand)
+		: this(config, (fileName, arguments, _, cancellationToken) => runCommand(fileName, arguments, cancellationToken))
+	{
+	}
+
+	/// <summary>
+	/// Initializes a new instance of the <see cref="SvnToGitMigrator"/> class with a command runner that
+	/// hands each line of standard output to a callback as it arrives, which the clone uses to report
+	/// the revisions git-svn has fetched
+	/// </summary>
+	/// <param name="config">Migration configuration</param>
+	/// <param name="runCommand">Runs an executable with the given arguments, reporting each line of its standard output</param>
+	internal SvnToGitMigrator(SvnMigrationConfig config, Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> runCommand)
 	{
 		_config = config;
-		_runCommand = runCommand;
+		_runStreamingCommand = runCommand;
+		_runCommand = (fileName, arguments, cancellationToken) => runCommand(fileName, arguments, static _ => { }, cancellationToken);
 	}
 
 	/// <summary>
@@ -335,8 +350,54 @@ public class SvnToGitMigrator
 			gitSvnArgs.Add($"--ignore-refs={ignoreRefs}");
 		}
 
-		return await RunGitCommandAsync(gitSvnArgs, progress, cancellationToken).ConfigureAwait(false);
+		// git-svn writes a line per revision it fetches. The clone is nearly the whole migration and can
+		// take hours, so report each one; otherwise a slow clone and a hung one look the same
+		int fetched = 0;
+		void OnCloneOutput(string line)
+		{
+			if (progress is not null && ParseFetchedRevision(line) is (long revision, string gitRef))
+			{
+				fetched++;
+				progress.Report(new MigrationProgress("Cloning", $"Fetched r{revision} ({gitRef})", 30, fetched, default));
+			}
+		}
+
+		return await RunGitCommandAsync(gitSvnArgs, progress, cancellationToken, OnCloneOutput).ConfigureAwait(false);
 	}
+
+	/// <summary>
+	/// Reads the revision and ref from a line git-svn writes as it fetches, such as
+	/// <c>r3 = 7c470ea... (refs/remotes/origin/trunk)</c>
+	/// </summary>
+	/// <param name="line">A line of <c>git svn clone</c>'s standard output</param>
+	/// <returns>The revision and ref, or <see langword="null"/> when the line reports no fetched revision</returns>
+	internal static (long Revision, string GitRef)? ParseFetchedRevision(string line)
+	{
+		Ensure.NotNull(line);
+
+		// r<digits> = <hex sha> (<ref>)
+		int equals = line.IndexOf(" = ", StringComparison.Ordinal);
+		int open = equals < 0 ? -1 : line.IndexOf(" (", equals + 3, StringComparison.Ordinal);
+		if (line.Length == 0 || line[0] != 'r' || equals < 2 || open < 0 || line[^1] != ')')
+		{
+			return null;
+		}
+
+		string number = line[1..equals];
+		string sha = line[(equals + 3)..open];
+		string gitRef = line[(open + 2)..^1];
+
+		return number.All(IsAsciiDigit)
+			&& sha.Length > 0 && sha.All(IsLowerHexDigit)
+			&& gitRef.Length > 0
+			&& long.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out long revision)
+			? (revision, gitRef)
+			: null;
+	}
+
+	private static bool IsAsciiDigit(char c) => c is >= '0' and <= '9';
+
+	private static bool IsLowerHexDigit(char c) => IsAsciiDigit(c) || c is >= 'a' and <= 'f';
 
 	private async Task<GitCommandResult> CleanupGitSvnReferencesAsync(List<string> warnings, IProgress<MigrationProgress>? progress, CancellationToken cancellationToken)
 	{
@@ -622,11 +683,14 @@ public class SvnToGitMigrator
 	private async Task<GitCommandResult> RunGitCommandAsync(
 		IEnumerable<string> arguments,
 		IProgress<MigrationProgress>? progress,
-		CancellationToken cancellationToken)
+		CancellationToken cancellationToken,
+		Action<string>? onOutputLine = null)
 	{
 		try
 		{
-			ProcessResult result = await _runCommand("git", arguments, cancellationToken).ConfigureAwait(false);
+			ProcessResult result = onOutputLine is null
+				? await _runCommand("git", arguments, cancellationToken).ConfigureAwait(false)
+				: await _runStreamingCommand("git", arguments, onOutputLine, cancellationToken).ConfigureAwait(false);
 
 			if (result.ExitCode != 0)
 			{
