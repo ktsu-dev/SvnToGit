@@ -471,6 +471,41 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	[DataRow(typeof(InvalidOperationException), "Failed to execute git command: git went away")]
+	[DataRow(typeof(System.ComponentModel.Win32Exception), "Git executable not found: git went away")]
+	[DataRow(typeof(FileNotFoundException), "Git executable not found: git went away")]
+	public async Task MigrateAsync_CloneThrows_ReportsAnErrorAndFailsTheCloningPhase(Type exceptionType, string expectedStep)
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<MigrationProgress> reports = [];
+			Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> succeed = StubRunner(failWhen: _ => false);
+			SvnToGitMigrator migrator = new(CreateConfig(directory), (fileName, arguments, cancellationToken) =>
+			{
+				string[] args = [.. arguments];
+				return IsGitSvnClone(args)
+					? throw (Exception)Activator.CreateInstance(exceptionType, "git went away")!
+					: succeed(fileName, args, cancellationToken);
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.StartsWith("Cloning failed", result.Errors[0]);
+			Assert.Contains("git went away", result.Errors[0]);
+			MigrationProgress error = reports.Single(report => report.Phase == "Error");
+			Assert.AreEqual(expectedStep, error.CurrentStep);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_WithoutExclusions_DoesNotPassIgnoreRefs()
 	{
 		string directory = CreateTempDirectory();
