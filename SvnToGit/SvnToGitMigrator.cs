@@ -75,6 +75,11 @@ public class SvnToGitMigrator
 		{
 			errors.Add("Git repository path is required");
 		}
+		else if (StartsWithLiteralTilde(_config.GitRepositoryPath))
+		{
+			// Nothing expands ~ here: the directory would be created as a folder named "~" under the working directory
+			errors.Add($"Git repository path starts with ~, which is not expanded to the home directory: {_config.GitRepositoryPath}");
+		}
 		else if (File.Exists(_config.GitRepositoryPath))
 		{
 			errors.Add($"Git repository path is an existing file, not a directory: {_config.GitRepositoryPath}");
@@ -106,6 +111,9 @@ public class SvnToGitMigrator
 
 		return errors.AsReadOnly();
 	}
+
+	private static bool StartsWithLiteralTilde(string path) =>
+		path == "~" || path.StartsWith("~/", StringComparison.Ordinal) || path.StartsWith("~\\", StringComparison.Ordinal);
 
 	/// <summary>
 	/// Reads an authors file the way git-svn will, and reports what it would silently ignore: a UTF-8 byte
