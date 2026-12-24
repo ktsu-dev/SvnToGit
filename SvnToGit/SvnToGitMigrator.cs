@@ -445,9 +445,7 @@ public class SvnToGitMigrator
 	{
 		// An SVN tag is a copy, which git-svn records as a commit on top of the copied revision. When
 		// that commit changes nothing, tag the revision it copied, as the usual git-svn idiom does.
-		string target = await IsEmptyCopyCommitAsync(remoteRef, cancellationToken).ConfigureAwait(false)
-			? $"{remoteRef}^"
-			: remoteRef;
+		string target = await EmptyCopySourceAsync(remoteRef, cancellationToken).ConfigureAwait(false) ?? remoteRef;
 
 		// Override tag.gpgSign, which turns a plain `git tag` into a signed annotated tag that needs a message
 		List<string> createTagArgs = ["-c", "tag.gpgSign=false", "-C", _config.GitRepositoryPath, "tag", tagName, target];
@@ -458,20 +456,48 @@ public class SvnToGitMigrator
 	}
 
 	/// <summary>
-	/// Whether <paramref name="commitRef"/> has a parent with the same tree, meaning the commit only
-	/// records the SVN copy and adds no change of its own
+	/// The parent of <paramref name="commitRef"/> with the same tree, meaning the commit only records the
+	/// SVN copy of that parent and adds no change of its own, or <see langword="null"/> when there is none
 	/// </summary>
-	private async Task<bool> IsEmptyCopyCommitAsync(string commitRef, CancellationToken cancellationToken)
+	/// <remarks>
+	/// A tag that was deleted and copied again is recorded as a merge whose first parent is the deleted
+	/// tag's commit and whose later parent is the revision it was copied from, so a later parent is
+	/// preferred: the first parent would pull the deleted tag's history into the tag.
+	/// </remarks>
+	private async Task<string?> EmptyCopySourceAsync(string commitRef, CancellationToken cancellationToken)
 	{
-		// Asked directly rather than through RunGitCommandAsync: a commit with no parent makes this fail,
-		// which is an answer, not an error to report
-		ProcessResult trees = await _runCommand(
+		// Asked directly rather than through RunGitCommandAsync: a failure here is an answer, not an error to report
+		ProcessResult commit = await _runCommand(
 			"git",
-			["-C", _config.GitRepositoryPath, "rev-parse", $"{commitRef}^{{tree}}", $"{commitRef}^^{{tree}}"],
+			["-C", _config.GitRepositoryPath, "log", "-1", "--format=%T%n%P", commitRef],
 			cancellationToken).ConfigureAwait(false);
 
-		string[] lines = trees.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-		return trees.ExitCode == 0 && lines.Length == 2 && lines[0].Trim() == lines[1].Trim();
+		string[] lines = [.. commit.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)];
+		if (commit.ExitCode != 0 || lines.Length != 2)
+		{
+			return null;
+		}
+
+		string tree = lines[0];
+		string[] parents = lines[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+		ProcessResult parentTrees = await _runCommand(
+			"git",
+			["-C", _config.GitRepositoryPath, "log", "--no-walk=unsorted", "--format=%H %T", .. parents],
+			cancellationToken).ConfigureAwait(false);
+
+		if (parentTrees.ExitCode != 0)
+		{
+			return null;
+		}
+
+		string[] matching = [.. parentTrees.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)
+			.Select(line => line.Split(' '))
+			.Where(fields => fields.Length == 2 && fields[1] == tree)
+			.Select(fields => fields[0])];
+
+		return matching.Length == 0
+			? null
+			: matching.FirstOrDefault(parent => parent != parents[0]) ?? matching[0];
 	}
 
 	/// <summary>
@@ -628,6 +654,8 @@ public class SvnToGitMigrator
 	private const string GitSvnRemotePrefix = "origin/";
 
 	private const string RemoteRefsNamespace = "refs/remotes/" + GitSvnRemotePrefix;
+
+	private static readonly char[] LineBreaks = ['\r', '\n'];
 
 	private const string TagsPrefix = "tags/";
 
