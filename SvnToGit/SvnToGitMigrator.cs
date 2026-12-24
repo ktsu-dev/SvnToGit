@@ -223,18 +223,35 @@ public class SvnToGitMigrator
 
 	private async Task<GitCommandResult> CloneSvnRepositoryAsync(IProgress<MigrationProgress>? progress, CancellationToken cancellationToken)
 	{
+		// git svn clone reads svn.<option> from git config for every option it isn't given on the command line:
+		// from the global and system config, and from a .git in its current directory. So run it from the new
+		// repository's own directory, which Initialization made and validation found empty, and settle every
+		// option the migration depends on. --prefix sets where the refs Cleanup converts are written, and -c,
+		// which outranks every config file, keeps trunk checked out and uses only the authors file chosen here.
+		// An empty value is what git-svn reads as unset.
+		string gitRepositoryPath = Path.GetFullPath(_config.GitRepositoryPath);
 		List<string> gitSvnArgs =
 		[
+			"-C",
+			gitRepositoryPath,
+			"-c",
+			"svn.noCheckout=false",
+			"-c",
+			"svn.authorsFile=",
+			"-c",
+			"svn.authorsProg=",
 			"svn",
 			"clone",
 			ResolveSvnUrl(_config.SvnRepositoryPath) ?? _config.SvnRepositoryPath,
-			_config.GitRepositoryPath,
-			"--stdlayout"
+			gitRepositoryPath,
+			"--stdlayout",
+			$"--prefix={GitSvnRemotePrefix}"
 		];
 
 		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile))
 		{
-			gitSvnArgs.Add($"--authors-file={_config.AuthorsFile}");
+			// Resolved here, because git-svn runs from the new repository's directory, not the caller's
+			gitSvnArgs.Add($"--authors-file={Path.GetFullPath(_config.AuthorsFile)}");
 		}
 
 		if (_config.PreserveEmptyDirectories)
