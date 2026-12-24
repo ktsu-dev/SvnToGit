@@ -350,7 +350,8 @@ public static class SvnToGitCli
 				authorsFile = NormalizePathAnswer(console.Ask<string>("[blue]Enter authors file path:[/]"));
 			}
 
-			bool preserveEmptyDirs = console.Confirm("Preserve empty directories?", true);
+			// Off by default: git-svn's --preserve-empty-dirs fails the clone once a directory has lost its last file
+			bool preserveEmptyDirs = console.Confirm("Preserve empty directories? (git-svn can fail on directories emptied in SVN history)", false);
 
 			// Advanced options
 			bool showAdvanced = console.Confirm("Configure advanced options?", false);

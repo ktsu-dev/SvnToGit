@@ -990,6 +990,84 @@ public class SvnToGitMigratorTests
 	public void BuildIgnoreRefsRegex_NothingExcluded_ReturnsNull() =>
 		Assert.IsNull(SvnToGitMigrator.BuildIgnoreRefsRegex([" "], []));
 
+	[TestMethod]
+	public async Task MigrateAsync_DefaultConfig_ClonesWithoutPreserveEmptyDirs()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: IsGitSvnClone, commands));
+
+			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			string clone = commands.Single(command => command.Contains(" svn clone ", StringComparison.Ordinal));
+			Assert.DoesNotContain("--preserve-empty-dirs", clone);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_PreserveEmptyDirsStripPathFailure_NamesTheOption()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory) with { PreserveEmptyDirectories = true };
+			SvnToGitMigrator migrator = new(config, CloneFailsWith(StripPathError));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.Contains(StripPathError, result.Errors[0]);
+			Assert.Contains("PreserveEmptyDirectories", result.Errors[0]);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_StripPathFailureWithoutPreserveEmptyDirs_ReportsTheErrorAsIs()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnToGitMigrator migrator = new(CreateConfig(directory), CloneFailsWith(StripPathError));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.HasCount(1, result.Errors);
+			Assert.AreEqual($"Cloning failed: {StripPathError}", result.Errors[0]);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	private const string StripPathError = "Failed to strip path 'd/.gitignore' ((?^:^trunk(/|$)))";
+
+	/// <summary>
+	/// Returns a runner that fails <c>git svn clone</c> with <paramref name="standardError"/> and succeeds otherwise.
+	/// </summary>
+	private static Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> CloneFailsWith(string standardError) =>
+		(_, arguments, _) =>
+		{
+			string[] args = [.. arguments];
+			return Task.FromResult(IsGitSvnClone(args)
+				? new ProcessResult(128, string.Empty, standardError)
+				: new ProcessResult(0, string.Empty, string.Empty));
+		};
+
 	private static readonly string[] ExpectedTagsWithRenames = ["1.0", "2.0", "svn-feature", "svn-feature-2", "svn-master"];
 
 	private static readonly string[] ExpectedTagsWithCaseRenames = ["1.0", "2.0", "V1.0", "svn-v1.0", "svn-v1.0-2"];
