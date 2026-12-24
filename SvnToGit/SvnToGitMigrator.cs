@@ -71,9 +71,16 @@ public class SvnToGitMigrator
 			errors.Add($"Git repository path must not exist or must be an empty directory: {_config.GitRepositoryPath}");
 		}
 
-		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile) && !File.Exists(_config.AuthorsFile))
+		if (_config.AuthorsFile is { } authorsFile && !string.IsNullOrWhiteSpace(authorsFile))
 		{
-			errors.Add($"Authors file does not exist: {_config.AuthorsFile}");
+			if (!File.Exists(authorsFile))
+			{
+				errors.Add($"Authors file does not exist: {authorsFile}");
+			}
+			else
+			{
+				errors.AddRange(AuthorsFileProblems(authorsFile));
+			}
 		}
 
 		// Check if git-svn is available
@@ -83,6 +90,69 @@ public class SvnToGitMigrator
 		}
 
 		return errors.AsReadOnly();
+	}
+
+	/// <summary>
+	/// Reads an authors file the way git-svn will, and reports what it would silently ignore: a UTF-8 byte
+	/// order mark, which becomes part of the first user name, and any line that isn't <c>svnuser = Full Name &lt;email&gt;</c>
+	/// </summary>
+	/// <param name="authorsFile">The authors file, which exists</param>
+	/// <returns>One error for each problem, naming the line it is on</returns>
+	internal static IEnumerable<string> AuthorsFileProblems(string authorsFile)
+	{
+		byte[] content;
+		try
+		{
+			content = File.ReadAllBytes(authorsFile);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			return [$"Authors file could not be read: {authorsFile}: {ex.Message}"];
+		}
+
+		List<string> problems = [];
+		const int utf8BomLength = 3;
+		bool hasBom = content.Length >= utf8BomLength && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF;
+		if (hasBom)
+		{
+			problems.Add($"Authors file starts with a UTF-8 byte order mark, which git-svn reads as part of the first user name. Save it as UTF-8 without a BOM: {authorsFile}");
+		}
+
+		int start = hasBom ? utf8BomLength : 0;
+		string[] lines = Encoding.UTF8.GetString(content, start, content.Length - start).Split('\n');
+		for (int i = 0; i < lines.Length; i++)
+		{
+			string line = lines[i].TrimEnd('\r');
+			string trimmed = line.Trim();
+			if (trimmed.Length > 0 && trimmed[0] != '#' && !IsAuthorsFileMapping(trimmed))
+			{
+				problems.Add($"Authors file line {i + 1} is not in the form svnuser = Full Name <email>, so git-svn would ignore it: {line}");
+			}
+		}
+
+		return problems;
+	}
+
+	/// <summary>
+	/// Whether a line is in the form git-svn's <c>load_authors</c> accepts,
+	/// <c>^\s*([^=]+?)\s*=\s*(.+?)\s*&lt;(.*)&gt;\s*$</c>. It drops every other line without a word, then
+	/// aborts the clone at the first commit whose author it has no mapping for, which can be hours in
+	/// </summary>
+	/// <param name="line">The line, without surrounding whitespace</param>
+	/// <returns>True if git-svn would read a mapping from the line</returns>
+	internal static bool IsAuthorsFileMapping(string line)
+	{
+		int equals = line.IndexOf('=');
+		if (equals <= 0 || line[..equals].Trim().Length == 0)
+		{
+			return false;
+		}
+
+		string identity = line[(equals + 1)..].Trim();
+		int emailStart = identity.IndexOf('<');
+		return identity.Length > 0 && identity[^1] == '>'
+			&& emailStart > 0
+			&& identity[..emailStart].Trim().Length > 0;
 	}
 
 	/// <summary>

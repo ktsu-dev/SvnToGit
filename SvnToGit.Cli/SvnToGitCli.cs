@@ -462,8 +462,10 @@ public static class SvnToGitCli
 			• Configuration validation
 
 			[bold yellow]Authors File Format:[/]
-			If you want to map SVN usernames to Git author information, create a text file with:
+			If you want to map SVN usernames to Git author information, create a text file with one line per user:
 			[grey]svnuser = Full Name <email@example.com>[/]
+			Add a [grey](no author) = Full Name <email@example.com>[/] line if any revision has no author,
+			as is common after cvs2svn or svnsync. Save the file as UTF-8 without a byte order mark.
 
 			[bold yellow]Migration Process:[/]
 			1. Validate configuration and prerequisites
