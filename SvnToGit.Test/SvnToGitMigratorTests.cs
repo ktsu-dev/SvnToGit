@@ -998,11 +998,11 @@ public class SvnToGitMigratorTests
 		try
 		{
 			List<string> commands = [];
-			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: args => args[0] == "svn" && args[1] == "clone", commands));
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: IsGitSvnClone, commands));
 
 			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
-			string clone = commands.Single(command => command.StartsWith("git svn clone ", StringComparison.Ordinal));
+			string clone = commands.Single(command => command.Contains(" svn clone ", StringComparison.Ordinal));
 			Assert.DoesNotContain("--preserve-empty-dirs", clone);
 		}
 		finally
@@ -1063,7 +1063,7 @@ public class SvnToGitMigratorTests
 		(_, arguments, _) =>
 		{
 			string[] args = [.. arguments];
-			return Task.FromResult(args.Length > 1 && args[0] == "svn" && args[1] == "clone"
+			return Task.FromResult(IsGitSvnClone(args)
 				? new ProcessResult(128, string.Empty, standardError)
 				: new ProcessResult(0, string.Empty, string.Empty));
 		};
