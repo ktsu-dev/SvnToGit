@@ -214,19 +214,19 @@ public class SvnToGitMigrator
 			}
 
 			// Phase 2: Clone SVN repository using git-svn
-			progress?.Report(new MigrationProgress("Cloning", "Cloning SVN repository with git-svn", 30, default, default));
+			progress?.Report(new MigrationProgress(CloningPhase, "Cloning SVN repository with git-svn", 30, default, default));
 
 			GitCommandResult cloneResult = await CloneSvnRepositoryAsync(progress, cancellationToken).ConfigureAwait(false);
 			if (!cloneResult.Success)
 			{
-				return Failed("Cloning", cloneResult.StandardError);
+				return Failed(CloningPhase, cloneResult.StandardError);
 			}
 
 			// git svn clone --stdlayout exits 0 having imported nothing when the URL has no top-level
 			// trunk/branches/tags, such as a flat repository or the trunk URL itself, so check for history
 			if (!await HasCommitsAsync(cancellationToken).ConfigureAwait(false))
 			{
-				return Failed("Cloning", NoCommitsImportedError);
+				return Failed(CloningPhase, NoCommitsImportedError);
 			}
 
 			// Phase 3: Clean up git-svn references
@@ -366,7 +366,7 @@ public class SvnToGitMigrator
 			if (progress is not null && ParseFetchedRevision(line) is (long revision, string gitRef))
 			{
 				fetched++;
-				progress.Report(new MigrationProgress("Cloning", $"Fetched r{revision} ({gitRef})", 30, fetched, default));
+				progress.Report(new MigrationProgress(CloningPhase, $"Fetched r{revision} ({gitRef})", 30, fetched, default));
 			}
 		}
 
@@ -572,6 +572,12 @@ public class SvnToGitMigrator
 			return "_";
 		}
 
+		// Nor the name HEAD: git branch rejects it, and a tag named HEAD is shadowed by the repository's HEAD
+		if (name == "HEAD")
+		{
+			return "_HEAD";
+		}
+
 		// git branch and git tag would read a name starting with - as an option
 		return name.StartsWith('-') ? $"_{name[1..]}" : name;
 	}
@@ -705,7 +711,7 @@ public class SvnToGitMigrator
 				// git svn writes its routine chatter to stderr too, so report only the part that explains the failure.
 				// The progress report keeps the full stderr for diagnostics.
 				string error = SummarizeGitError(result.StandardError);
-				progress?.Report(new MigrationProgress("Error", $"Git command failed: {FirstLine(error)}", 0, default, default)
+				progress?.Report(new MigrationProgress(ErrorPhase, $"Git command failed: {FirstLine(error)}", 0, default, default)
 				{
 					Errors = [result.StandardError]
 				});
@@ -727,7 +733,7 @@ public class SvnToGitMigrator
 		}
 		catch (InvalidOperationException ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Failed to execute git command: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Failed to execute git command: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -741,7 +747,7 @@ public class SvnToGitMigrator
 		}
 		catch (System.ComponentModel.Win32Exception ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Git executable not found: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Git executable not found: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -755,7 +761,7 @@ public class SvnToGitMigrator
 		}
 		catch (FileNotFoundException ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Git executable not found: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Git executable not found: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -881,6 +887,16 @@ public class SvnToGitMigrator
 	private const string RemoteRefsNamespace = "refs/remotes/" + GitSvnRemotePrefix;
 
 	private static readonly char[] LineBreaks = ['\r', '\n'];
+
+	/// <summary>
+	/// The phase reported while git svn clone fetches the SVN history
+	/// </summary>
+	private const string CloningPhase = "Cloning";
+
+	/// <summary>
+	/// The phase of the progress report sent when a git command fails
+	/// </summary>
+	private const string ErrorPhase = "Error";
 
 	private const string TagsPrefix = "tags/";
 
