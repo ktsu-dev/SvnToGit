@@ -1009,7 +1009,7 @@ public class SvnToGitMigratorTests
 			SvnToGitMigrator migrator = new(CreateConfig(directory), (fileName, arguments, onLine, _) =>
 			{
 				string[] args = [.. arguments];
-				if (args[0] == "svn" && args[1] == "clone")
+				if (IsGitSvnClone(args))
 				{
 					onLine("Initialized empty Git repository in /tmp/git/.git/");
 					onLine("\tA\ttrunk/readme.txt");
