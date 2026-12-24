@@ -30,7 +30,7 @@ public class SvnToGitMigratorTests
 
 		try
 		{
-			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: args => args[0] == "svn" && args[1] == "clone"));
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: IsGitSvnClone));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -46,6 +46,81 @@ public class SvnToGitMigratorTests
 		}
 	}
 
+	private const string GitSvnCloneFailureStderr =
+		"hint: Using 'master' as the name for the initial branch. This default branch name\n" +
+		"hint: is subject to change. To configure the initial branch name to use in all\n" +
+		"hint:\n" +
+		"hint: \tgit config --global init.defaultBranch <name>\n" +
+		"Found possible branch point: file:///srv/svn/trunk => file:///srv/svn/branches/feature, 2\n" +
+		"Found branch parent: (refs/remotes/origin/feature) 36a447e0c2b1\n" +
+		"Following parent with do_switch\n" +
+		"Successfully followed parent\n" +
+		"r3 = 1b2c3d4e5f (refs/remotes/origin/feature)\n" +
+		"error: Untracked working tree file 'a.txt' would be overwritten by merge.\n" +
+		"read-tree -m -u -v HEAD HEAD: command returned error: 128\n";
+
+	[TestMethod]
+	public async Task MigrateAsync_CloneFailsWithGitSvnChatter_ReportsOnlyTheErrorLines()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<MigrationProgress> reports = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), (_, arguments, _) =>
+			{
+				string[] args = [.. arguments];
+				return Task.FromResult(IsGitSvnClone(args)
+					? new ProcessResult(1, string.Empty, GitSvnCloneFailureStderr)
+					: new ProcessResult(0, string.Empty, string.Empty));
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.Contains("Cloning failed", result.Errors[0]);
+			Assert.Contains("error: Untracked working tree file 'a.txt' would be overwritten by merge.", result.Errors[0]);
+			Assert.Contains("read-tree -m -u -v HEAD HEAD: command returned error: 128", result.Errors[0]);
+			Assert.DoesNotContain("hint:", result.Errors[0]);
+			Assert.DoesNotContain("Successfully followed parent", result.Errors[0]);
+			Assert.DoesNotContain("Found possible branch point", result.Errors[0]);
+
+			MigrationProgress error = reports.Single(r => r.Phase == "Error");
+			Assert.DoesNotContain("\n", error.CurrentStep);
+			Assert.Contains("error: Untracked working tree file 'a.txt'", error.CurrentStep);
+			Assert.AreEqual(GitSvnCloneFailureStderr, error.Errors[0], "The progress report keeps the full stderr for diagnostics");
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_WithoutAnErrorLine_KeepsTheLastLinesWithoutChatter()
+	{
+		string stderr = "hint: one\nline 1\nline 2\nSuccessfully followed parent\nline 3\nline 4\nline 5\nline 6\n";
+
+		string summary = SvnToGitMigrator.SummarizeGitError(stderr);
+
+		Assert.AreEqual("line 2\nline 3\nline 4\nline 5\nline 6", summary);
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_FatalLine_StartsTheSummary()
+	{
+		string summary = SvnToGitMigrator.SummarizeGitError("Initialized empty Git repository in /x/.git/\r\nfatal: unable to access 'https://svn/': Could not resolve host\r\n");
+
+		Assert.AreEqual("fatal: unable to access 'https://svn/': Could not resolve host", summary);
+	}
+
+	[TestMethod]
+	public void SummarizeGitError_OnlyChatter_ReturnsTheWholeStderr()
+	{
+		Assert.AreEqual("hint: nothing else", SvnToGitMigrator.SummarizeGitError("hint: nothing else\n"));
+	}
+
 	[TestMethod]
 	public async Task MigrateAsync_CloneFails_DoesNotRunLaterPhasesOrReportCompletion()
 	{
@@ -55,7 +130,7 @@ public class SvnToGitMigratorTests
 		{
 			List<string> commands = [];
 			List<MigrationProgress> reports = [];
-			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: args => args[0] == "svn" && args[1] == "clone", commands));
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: IsGitSvnClone, commands));
 
 			await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -297,8 +372,57 @@ public class SvnToGitMigratorTests
 
 			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
 
-			string clone = commands.Single(c => c.StartsWith("git svn clone ", StringComparison.Ordinal));
+			string clone = commands.Single(c => c.Contains(" svn clone ", StringComparison.Ordinal));
 			Assert.Contains(@"--ignore-refs=^refs/remotes/origin/(?:experimental|tags/v1\.0)$", clone);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_RunsTheCloneInTheNewRepositoryWithTheSvnOptionsItDependsOnSet()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnMigrationConfig config = CreateConfig(directory);
+			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands));
+
+			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			// Config in the caller's directory, or global svn.prefix, svn.noCheckout or svn.authorsfile, must not apply
+			string clone = commands.Single(c => c.Contains(" svn clone ", StringComparison.Ordinal));
+			string gitRepositoryPath = Path.GetFullPath(config.GitRepositoryPath);
+			Assert.StartsWith($"git -C {gitRepositoryPath} -c svn.noCheckout=false -c svn.authorsFile= -c svn.authorsProg= svn clone ", clone);
+			Assert.Contains(" --prefix=origin/ ", clone);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_RelativeAuthorsFile_PassesItsFullPathToTheClone()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			// The clone runs from the new repository's directory, so a path relative to the caller's must be resolved first
+			string authorsFile = Path.Combine(directory, "authors.txt");
+			await File.WriteAllTextAsync(authorsFile, "user = User <user@example.com>", TestContext.CancellationToken).ConfigureAwait(false);
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory) with { AuthorsFile = Path.GetRelativePath(Environment.CurrentDirectory, authorsFile) }, StubRunner(failWhen: _ => false, commands));
+
+			await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			string clone = commands.Single(c => c.Contains(" svn clone ", StringComparison.Ordinal));
+			Assert.Contains($" --authors-file={Path.GetFullPath(authorsFile)} ", clone);
 		}
 		finally
 		{
@@ -339,7 +463,7 @@ public class SvnToGitMigratorTests
 				ExcludeBranches = ["experimental"],
 				ExcludeTags = ["v1.0"],
 			};
-			string remotes = "  origin/trunk\n  origin/feature\n  origin/experimental\n  origin/tags/v1.0\n  origin/tags/v2.0\n";
+			string remotes = "origin/trunk\norigin/feature\norigin/experimental\norigin/tags/v1.0\norigin/tags/v2.0\n";
 			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -432,6 +556,43 @@ public class SvnToGitMigratorTests
 				await GitAsync(config.GitRepositoryPath, "rev-parse", "1.0^{commit}").ConfigureAwait(false));
 
 			// 2.0 changed a file in the tag, so the tag keeps that commit
+			Assert.AreEqual(
+				await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/remotes/origin/tags/2.0").ConfigureAwait(false),
+				await GitAsync(config.GitRepositoryPath, "rev-parse", "2.0^{commit}").ConfigureAwait(false));
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_SvnTagDeletedAndRecreated_TagsTheRevisionItWasCopiedFrom()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// git-svn records a tag that was deleted and copied again as a merge: its first parent is the
+			// deleted tag's commit, and its second the revision it was copied from, whose tree it shares
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "HEAD").ConfigureAwait(false);
+			string deletedTag = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create tag 3.0").ConfigureAwait(false);
+			string copySource = await GitAsync(config.GitRepositoryPath, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", "refs/remotes/origin/tags/2.0^{tree}", "-p", trunk, "-m", "Change trunk").ConfigureAwait(false);
+			string recreatedTag = await GitAsync(config.GitRepositoryPath, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", $"{copySource}^{{tree}}", "-p", deletedTag, "-p", copySource, "-m", "Create tag 3.0 again").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/tags/3.0", recreatedTag).ConfigureAwait(false);
+
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.AreEqual(copySource, await GitAsync(config.GitRepositoryPath, "rev-parse", "3.0^{commit}").ConfigureAwait(false));
+
+			// The plain copy and the copy with a change of its own are tagged as before
+			Assert.AreEqual(trunk, await GitAsync(config.GitRepositoryPath, "rev-parse", "1.0^{commit}").ConfigureAwait(false));
 			Assert.AreEqual(
 				await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/remotes/origin/tags/2.0").ConfigureAwait(false),
 				await GitAsync(config.GitRepositoryPath, "rev-parse", "2.0^{commit}").ConfigureAwait(false));
@@ -554,6 +715,44 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_CleanupFailsAfterARename_KeepsTheRenameWarningOnTheFailedResult()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// origin/master is renamed to svn-master before origin/trunk-fixes, which is listed after it, fails
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
+			string svnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch master").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/master", svnMaster).ConfigureAwait(false);
+			Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> realGit = RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath));
+			SvnToGitMigrator migrator = new(config, (fileName, arguments, cancellationToken) =>
+			{
+				string[] args = [.. arguments];
+				return args.Contains("branch") && args.Contains("trunk-fixes")
+					? Task.FromResult(new ProcessResult(128, string.Empty, "fatal: cannot lock ref"))
+					: realGit(fileName, args, cancellationToken);
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.Contains("Cleanup failed: could not create branch trunk-fixes", result.Errors[0]);
+			Assert.AreEqual(svnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "svn-master").ConfigureAwait(false));
+			Assert.HasCount(1, result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+			Assert.Contains("SVN branch master was migrated as svn-master", result.Warnings[0]);
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	[DataRow("Master")]
 	[DataRow("MASTER")]
 	public async Task MigrateAsync_SvnBranchNamedLikeAnExistingLocalBranchButForCase_MigratesItUnderAnotherNameWithAWarning(string svnBranch)
@@ -598,7 +797,7 @@ public class SvnToGitMigratorTests
 		try
 		{
 			List<string> commands = [];
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/100%25\n  origin/tags/release%202\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/100%25\norigin/tags/release%202\n";
 			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -619,6 +818,32 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnNamesEndingInUnicodeSpace_KeepsTheSpaceInRefNames()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			// git-svn escapes only ASCII space and tab, so a no-break or ideographic space reaches the ref name as is
+			List<string> commands = [];
+			string remotes = "origin/trunk\norigin/release\u00A0\r\norigin/tags/v1\u3000\n";
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string log = string.Join(Environment.NewLine, commands);
+			Assert.IsTrue(commands.Any(c => c.Contains(" branch release\u00A0 origin/release\u00A0 ", StringComparison.Ordinal)), log);
+			Assert.IsTrue(commands.Any(c => c.Contains(" tag v1\u3000 origin/tags/v1\u3000 ", StringComparison.Ordinal)), log);
+			Assert.IsEmpty(result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_TwoSvnBranchesBecomeTheSameGitName_RenamesTheSecondWithAWarning()
 	{
 		string directory = CreateTempDirectory();
@@ -626,7 +851,7 @@ public class SvnToGitMigratorTests
 		try
 		{
 			List<string> commands = [];
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/my%3Afeature\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/my%3Afeature\n";
 			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -652,7 +877,7 @@ public class SvnToGitMigratorTests
 		{
 			List<string> commands = [];
 			SvnMigrationConfig config = CreateConfig(directory) with { ExcludeBranches = ["my feature"], ExcludeTags = ["release 2"] };
-			string remotes = "  origin/trunk\n  origin/my%20feature\n  origin/tags/release%202\n";
+			string remotes = "origin/trunk\norigin/my%20feature\norigin/tags/release%202\n";
 			SvnToGitMigrator migrator = new(config, StubRunner(failWhen: _ => false, commands, remotes));
 
 			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
@@ -746,7 +971,7 @@ public class SvnToGitMigratorTests
 	private static Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> StubRunner(
 		Func<string[], bool> failWhen,
 		List<string>? commands = null,
-		string remoteBranches = "  origin/trunk\n  origin/feature\n") =>
+		string remoteBranches = "origin/trunk\norigin/feature\n") =>
 		(fileName, arguments, _) =>
 		{
 			string[] args = [.. arguments];
@@ -774,12 +999,13 @@ public class SvnToGitMigratorTests
 		(fileName, arguments, cancellationToken) =>
 		{
 			string[] args = [.. arguments];
-			if (args.Length > 0 && args[0] == "svn")
+			string[] subcommand = WithoutGitOptions(args);
+			if (subcommand.Length > 0 && subcommand[0] == "svn")
 			{
-				if (args.Length > 3 && args[1] == "clone")
+				if (subcommand.Length > 3 && subcommand[1] == "clone")
 				{
-					Directory.Delete(args[3]);
-					Directory.Move(preparedClone, args[3]);
+					Directory.Delete(subcommand[3]);
+					Directory.Move(preparedClone, subcommand[3]);
 				}
 
 				return Task.FromResult(new ProcessResult(0, string.Empty, string.Empty));
@@ -787,6 +1013,30 @@ public class SvnToGitMigratorTests
 
 			return ProcessRunner.RunCommandAsync(fileName, args, cancellationToken);
 		};
+
+	/// <summary>
+	/// Whether <paramref name="args"/> run <c>git svn clone</c>, after any <c>-C</c> and <c>-c</c> options
+	/// </summary>
+	private static bool IsGitSvnClone(string[] args)
+	{
+		string[] subcommand = WithoutGitOptions(args);
+		return subcommand.Length > 1 && subcommand[0] == "svn" && subcommand[1] == "clone";
+	}
+
+	/// <summary>
+	/// Drops the leading <c>-C &lt;path&gt;</c> and <c>-c &lt;name=value&gt;</c> options from git's arguments,
+	/// leaving the subcommand and its own arguments
+	/// </summary>
+	private static string[] WithoutGitOptions(string[] args)
+	{
+		int start = 0;
+		while (start + 1 < args.Length && args[start] is "-C" or "-c")
+		{
+			start += 2;
+		}
+
+		return args[start..];
+	}
 
 	/// <summary>
 	/// Moves a repository built at <paramref name="gitRepositoryPath"/> aside, so the path is free when the

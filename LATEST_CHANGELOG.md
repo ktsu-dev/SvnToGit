@@ -1,9 +1,6 @@
-## v2.3.3 (patch)
+## v2.3.4-pre.2 (prerelease)
 
-Changes since v2.3.2:
+Changes since v2.3.4-pre.1:
 
-- Move the disallowed-name warning out of the ref cleanup loop (Claude)
-- Give SVN branches and tags with spaces Git names without %XX escapes [patch] (Claude)
-- Escape a literal % in a local SVN repository path [patch] (Claude)
-- Refuse a Git repository path that already has something in it [patch] (Claude)
+- Bump Polyfill from 12.0.0 to 12.1.0 (dependabot[bot])
 

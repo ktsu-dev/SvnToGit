@@ -143,7 +143,7 @@ public class SvnToGitMigrator
 			GitCommandResult cleanupResult = await CleanupGitSvnReferencesAsync(warnings, progress, cancellationToken).ConfigureAwait(false);
 			if (!cleanupResult.Success)
 			{
-				return Failed("Cleanup", cleanupResult.StandardError);
+				return Failed("Cleanup", cleanupResult.StandardError, warnings);
 			}
 
 			// Phase 4: Finalization
@@ -175,10 +175,20 @@ public class SvnToGitMigrator
 	internal const string NoCommitsImportedError =
 		"No commits were imported. The repository may not use the standard trunk/branches/tags layout, or the URL points inside it (e.g. at trunk).";
 
-	private static MigrationResult Failed(string phase, string error) =>
+	/// <summary>
+	/// The result of a migration that failed in <paramref name="phase"/>
+	/// </summary>
+	/// <param name="phase">The phase that failed</param>
+	/// <param name="error">Why it failed</param>
+	/// <param name="warnings">
+	/// The warnings collected before the failure, such as a branch renamed during Cleanup, which explain what
+	/// the half-converted repository left on disk holds
+	/// </param>
+	private static MigrationResult Failed(string phase, string error, IEnumerable<string>? warnings = null) =>
 		new(false, null, null)
 		{
-			Errors = [$"{phase} failed: {error}"]
+			Errors = [$"{phase} failed: {error}"],
+			Warnings = [.. warnings ?? []]
 		};
 
 	private bool IsGitSvnAvailable()
@@ -213,18 +223,35 @@ public class SvnToGitMigrator
 
 	private async Task<GitCommandResult> CloneSvnRepositoryAsync(IProgress<MigrationProgress>? progress, CancellationToken cancellationToken)
 	{
+		// git svn clone reads svn.<option> from git config for every option it isn't given on the command line:
+		// from the global and system config, and from a .git in its current directory. So run it from the new
+		// repository's own directory, which Initialization made and validation found empty, and settle every
+		// option the migration depends on. --prefix sets where the refs Cleanup converts are written, and -c,
+		// which outranks every config file, keeps trunk checked out and uses only the authors file chosen here.
+		// An empty value is what git-svn reads as unset.
+		string gitRepositoryPath = Path.GetFullPath(_config.GitRepositoryPath);
 		List<string> gitSvnArgs =
 		[
+			"-C",
+			gitRepositoryPath,
+			"-c",
+			"svn.noCheckout=false",
+			"-c",
+			"svn.authorsFile=",
+			"-c",
+			"svn.authorsProg=",
 			"svn",
 			"clone",
 			ResolveSvnUrl(_config.SvnRepositoryPath) ?? _config.SvnRepositoryPath,
-			_config.GitRepositoryPath,
-			"--stdlayout"
+			gitRepositoryPath,
+			"--stdlayout",
+			$"--prefix={GitSvnRemotePrefix}"
 		];
 
 		if (!string.IsNullOrWhiteSpace(_config.AuthorsFile))
 		{
-			gitSvnArgs.Add($"--authors-file={_config.AuthorsFile}");
+			// Resolved here, because git-svn runs from the new repository's directory, not the caller's
+			gitSvnArgs.Add($"--authors-file={Path.GetFullPath(_config.AuthorsFile)}");
 		}
 
 		if (_config.PreserveEmptyDirectories)
@@ -255,9 +282,7 @@ public class SvnToGitMigrator
 		// Compared without case, because on NTFS and APFS refs/heads/Master is the same file as
 		// refs/heads/master, and a clone of the result there could not hold both
 		HashSet<string> takenBranchNames = new(
-			localBranchesResult.StandardOutput
-				.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-				.Select(line => line.Trim()),
+			RefLines(localBranchesResult.StandardOutput),
 			StringComparer.OrdinalIgnoreCase);
 
 		// Convert remote branches to local branches. List them with plumbing, because git branch -r follows
@@ -273,9 +298,7 @@ public class SvnToGitMigrator
 		// Parse remote refs. Trunk is already the checked-out branch, and is matched exactly, so a branch
 		// whose name merely contains "trunk" is still migrated. The clone is always --stdlayout, so an
 		// origin/git-svn ref here is a real SVN branch named git-svn, and is migrated like any other.
-		List<string> remoteRefs = [.. result.StandardOutput
-			.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-			.Select(line => line.Trim())
+		List<string> remoteRefs = [.. RefLines(result.StandardOutput)
 			.Where(line => line.StartsWith(GitSvnRemotePrefix, StringComparison.Ordinal))
 			.Where(line => line is not TrunkRemoteRef)
 			.Where(line => !IsExcludedRemoteRef(line))];
@@ -455,9 +478,7 @@ public class SvnToGitMigrator
 	{
 		// An SVN tag is a copy, which git-svn records as a commit on top of the copied revision. When
 		// that commit changes nothing, tag the revision it copied, as the usual git-svn idiom does.
-		string target = await IsEmptyCopyCommitAsync(remoteRef, cancellationToken).ConfigureAwait(false)
-			? $"{remoteRef}^"
-			: remoteRef;
+		string target = await EmptyCopySourceAsync(remoteRef, cancellationToken).ConfigureAwait(false) ?? remoteRef;
 
 		// Override tag.gpgSign, which turns a plain `git tag` into a signed annotated tag that needs a message
 		List<string> createTagArgs = ["-c", "tag.gpgSign=false", "-C", _config.GitRepositoryPath, "tag", tagName, target];
@@ -468,20 +489,48 @@ public class SvnToGitMigrator
 	}
 
 	/// <summary>
-	/// Whether <paramref name="commitRef"/> has a parent with the same tree, meaning the commit only
-	/// records the SVN copy and adds no change of its own
+	/// The parent of <paramref name="commitRef"/> with the same tree, meaning the commit only records the
+	/// SVN copy of that parent and adds no change of its own, or <see langword="null"/> when there is none
 	/// </summary>
-	private async Task<bool> IsEmptyCopyCommitAsync(string commitRef, CancellationToken cancellationToken)
+	/// <remarks>
+	/// A tag that was deleted and copied again is recorded as a merge whose first parent is the deleted
+	/// tag's commit and whose later parent is the revision it was copied from, so a later parent is
+	/// preferred: the first parent would pull the deleted tag's history into the tag.
+	/// </remarks>
+	private async Task<string?> EmptyCopySourceAsync(string commitRef, CancellationToken cancellationToken)
 	{
-		// Asked directly rather than through RunGitCommandAsync: a commit with no parent makes this fail,
-		// which is an answer, not an error to report
-		ProcessResult trees = await _runCommand(
+		// Asked directly rather than through RunGitCommandAsync: a failure here is an answer, not an error to report
+		ProcessResult commit = await _runCommand(
 			"git",
-			["-C", _config.GitRepositoryPath, "rev-parse", $"{commitRef}^{{tree}}", $"{commitRef}^^{{tree}}"],
+			["-C", _config.GitRepositoryPath, "log", "-1", "--format=%T%n%P", commitRef],
 			cancellationToken).ConfigureAwait(false);
 
-		string[] lines = trees.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-		return trees.ExitCode == 0 && lines.Length == 2 && lines[0].Trim() == lines[1].Trim();
+		string[] lines = [.. commit.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)];
+		if (commit.ExitCode != 0 || lines.Length != 2)
+		{
+			return null;
+		}
+
+		string tree = lines[0];
+		string[] parents = lines[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+		ProcessResult parentTrees = await _runCommand(
+			"git",
+			["-C", _config.GitRepositoryPath, "log", "--no-walk=unsorted", "--format=%H %T", .. parents],
+			cancellationToken).ConfigureAwait(false);
+
+		if (parentTrees.ExitCode != 0)
+		{
+			return null;
+		}
+
+		string[] matching = [.. parentTrees.StandardOutput.Split(LineBreaks, StringSplitOptions.RemoveEmptyEntries)
+			.Select(line => line.Split(' '))
+			.Where(fields => fields.Length == 2 && fields[1] == tree)
+			.Select(fields => fields[0])];
+
+		return matching.Length == 0
+			? null
+			: matching.FirstOrDefault(parent => parent != parents[0]) ?? matching[0];
 	}
 
 	/// <summary>
@@ -517,7 +566,10 @@ public class SvnToGitMigrator
 
 			if (result.ExitCode != 0)
 			{
-				progress?.Report(new MigrationProgress("Error", $"Git command failed: {result.StandardError}", 0, default, default)
+				// git svn writes its routine chatter to stderr too, so report only the part that explains the failure.
+				// The progress report keeps the full stderr for diagnostics.
+				string error = SummarizeGitError(result.StandardError);
+				progress?.Report(new MigrationProgress("Error", $"Git command failed: {FirstLine(error)}", 0, default, default)
 				{
 					Errors = [result.StandardError]
 				});
@@ -526,7 +578,7 @@ public class SvnToGitMigrator
 				{
 					Success = false,
 					StandardOutput = result.StandardOutput,
-					StandardError = result.StandardError
+					StandardError = error
 				};
 			}
 
@@ -582,6 +634,59 @@ public class SvnToGitMigrator
 	}
 
 	/// <summary>
+	/// The number of trailing stderr lines reported when a failed git command printed no
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line
+	/// </summary>
+	internal const int FallbackErrorLineCount = 5;
+
+	/// <summary>
+	/// Reduces a failed git command's stderr to the lines that explain the failure: those from the first
+	/// <c>error:</c>, <c>fatal:</c> or <c>ERROR</c> line onward, or the last few lines when there is none.
+	/// <c>hint:</c> lines and git-svn's branch-following progress are left out either way.
+	/// </summary>
+	/// <param name="standardError">Everything the command wrote to stderr</param>
+	/// <returns>The lines to report, joined with newlines</returns>
+	internal static string SummarizeGitError(string standardError)
+	{
+		string[] lines = [.. standardError
+			.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Trim().Length > 0 && !IsGitChatter(line))];
+
+		int first = Array.FindIndex(lines, IsGitErrorLine);
+		IEnumerable<string> reported = first >= 0
+			? lines.Skip(first)
+			: lines.Skip(Math.Max(0, lines.Length - FallbackErrorLineCount));
+
+		string summary = string.Join("\n", reported);
+		return summary.Length > 0 ? summary : standardError.Trim();
+	}
+
+	private static bool IsGitErrorLine(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("error:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase)
+			|| trimmed.StartsWith("ERROR", StringComparison.Ordinal);
+	}
+
+	private static bool IsGitChatter(string line)
+	{
+		string trimmed = line.TrimStart();
+		return trimmed.StartsWith("hint:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found possible branch point:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Found branch parent:", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Following parent with do_switch", StringComparison.Ordinal)
+			|| trimmed.StartsWith("Successfully followed parent", StringComparison.Ordinal);
+	}
+
+	private static string FirstLine(string text)
+	{
+		int newline = text.IndexOf('\n', StringComparison.Ordinal);
+		return newline < 0 ? text : text[..newline];
+	}
+
+	/// <summary>
 	/// Builds the Perl regular expression that <c>git svn clone --ignore-refs</c> matches against the
 	/// remote refs it would create, so excluded branches and tags are never fetched
 	/// </summary>
@@ -612,6 +717,20 @@ public class SvnToGitMigrator
 			: ExclusionNames(_config.ExcludeBranches).Contains(name, StringComparer.Ordinal);
 	}
 
+	/// <summary>
+	/// Splits <c>git for-each-ref --format</c> output into its ref names, one per line
+	/// </summary>
+	/// <remarks>
+	/// Only the line terminator is removed. <see cref="string.Trim()"/> would also strip a no-break or
+	/// ideographic space that ends an SVN name, which git-svn leaves unescaped in the ref name, and the
+	/// trimmed name would then name a ref that does not exist.
+	/// </remarks>
+	/// <param name="output">The command's standard output</param>
+	internal static IEnumerable<string> RefLines(string output) =>
+		output.Split('\n')
+			.Select(line => line.TrimEnd('\r'))
+			.Where(line => line.Length > 0);
+
 	private static bool IsTagRef(string remoteRef) =>
 		remoteRef[GitSvnRemotePrefix.Length..].StartsWith(TagsPrefix, StringComparison.Ordinal);
 
@@ -624,6 +743,8 @@ public class SvnToGitMigrator
 	private const string GitSvnRemotePrefix = "origin/";
 
 	private const string RemoteRefsNamespace = "refs/remotes/" + GitSvnRemotePrefix;
+
+	private static readonly char[] LineBreaks = ['\r', '\n'];
 
 	private const string TagsPrefix = "tags/";
 

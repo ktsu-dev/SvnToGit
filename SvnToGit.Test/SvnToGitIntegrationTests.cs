@@ -132,6 +132,91 @@ public class SvnToGitIntegrationTests
 	}
 
 	[TestMethod]
+	[DoNotParallelize] // Points GIT_CONFIG_GLOBAL, which every git child process inherits, at a temp file
+	public async Task MigrateAsync_SvnOptionsInGlobalConfig_MigrateAsWithACleanConfig()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+		string? originalGlobalConfig = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
+			await RunAsync("svn", "copy", "--quiet", "-m", "Tag v1", $"{url}/trunk", $"{url}/tags/v1").ConfigureAwait(false);
+			string authorsFile = await WriteAuthorsFileAsync(directory).ConfigureAwait(false);
+
+			// git svn clone reads svn.<option> from git config for every option it is not given on the command line
+			string globalConfig = Path.Combine(directory, "gitconfig");
+			await File.WriteAllTextAsync(globalConfig, $"[svn]\n\tprefix = svn/\n\tnoCheckout = true\n\tauthorsfile = {authorsFile}\n", TestContext.CancellationToken).ConfigureAwait(false);
+			Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", globalConfig);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			await AssertMigratedAsWithACleanConfigAsync(gitRepository).ConfigureAwait(false);
+		}
+		finally
+		{
+			Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", originalGlobalConfig);
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	[DoNotParallelize] // Changes the process's current directory
+	public async Task MigrateAsync_RunFromAnotherGitSvnClone_IgnoresThatClonesSvnConfig()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+		string originalDirectory = Environment.CurrentDirectory;
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
+			await RunAsync("svn", "copy", "--quiet", "-m", "Tag v1", $"{url}/trunk", $"{url}/tags/v1").ConfigureAwait(false);
+			string authorsFile = await WriteAuthorsFileAsync(directory).ConfigureAwait(false);
+
+			// git-svn reads the config of a .git in its current directory, as an earlier clone's would be
+			string earlierClone = Path.Combine(directory, "earlier");
+			Directory.CreateDirectory(earlierClone);
+			await RunAsync("git", "-C", earlierClone, "init", "--quiet").ConfigureAwait(false);
+			await RunAsync("git", "-C", earlierClone, "config", "svn.prefix", "svn/").ConfigureAwait(false);
+			await RunAsync("git", "-C", earlierClone, "config", "svn.authorsfile", authorsFile).ConfigureAwait(false);
+			Environment.CurrentDirectory = earlierClone;
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			await AssertMigratedAsWithACleanConfigAsync(gitRepository).ConfigureAwait(false);
+		}
+		finally
+		{
+			Environment.CurrentDirectory = originalDirectory;
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
 	public async Task MigrateAsync_SvnRefsNamedHeadOrStartingWithADash_MigratesEveryRefUnderAnAllowedName()
 	{
 		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
@@ -306,6 +391,38 @@ public class SvnToGitIntegrationTests
 		await RunAsync("svn", "import", "--quiet", "-m", "Add readme", source, $"{url}/trunk").ConfigureAwait(false);
 
 		await RunAsync("svn", "copy", "--quiet", "-m", "Create the feature branch", $"{url}/trunk", $"{url}/branches/feature").ConfigureAwait(false);
+	}
+
+	/// <summary>
+	/// Writes an authors file that maps every SVN author to <c>Mapped Author</c>, so a test can tell whether a
+	/// migration used it
+	/// </summary>
+	private static async Task<string> WriteAuthorsFileAsync(string directory)
+	{
+		string svnAuthors = await RunAsync("svn", "log", "--quiet", "--xml", SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(Path.Combine(directory, "svn")))).ConfigureAwait(false);
+		IEnumerable<string> authors = System.Xml.Linq.XDocument.Parse(svnAuthors).Descendants("author").Select(author => author.Value).Distinct();
+		string authorsFile = Path.Combine(directory, "authors.txt");
+		await File.WriteAllLinesAsync(authorsFile, authors.Select(author => $"{author} = Mapped Author <mapped@example.com>")).ConfigureAwait(false);
+		return authorsFile;
+	}
+
+	/// <summary>
+	/// Asserts that <paramref name="gitRepository"/> holds what a migration with no svn.* config and no authors
+	/// file makes of <see cref="CreateSvnRepositoryAsync"/>'s repository with a tag <c>v1</c>
+	/// </summary>
+	private static async Task AssertMigratedAsWithACleanConfigAsync(string gitRepository)
+	{
+		Assert.AreEqual("hello", (await File.ReadAllTextAsync(Path.Combine(gitRepository, "readme.txt")).ConfigureAwait(false)).Trim(), "trunk should be checked out");
+
+		string branches = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/heads").ConfigureAwait(false);
+		Assert.Contains("feature", branches);
+		string tags = await RunAsync("git", "-C", gitRepository, "tag", "--list").ConfigureAwait(false);
+		Assert.Contains("v1", tags);
+
+		string authors = await RunAsync("git", "-C", gitRepository, "log", "--all", "--format=%an").ConfigureAwait(false);
+		Assert.DoesNotContain("Mapped Author", authors, "no authors file was chosen, so none should be used");
+		ProcessResult authorsConfig = await ProcessRunner.RunCommandAsync("git", ["-C", gitRepository, "config", "--local", "--get", "svn.authorsfile"]).ConfigureAwait(false);
+		Assert.AreNotEqual(0, authorsConfig.ExitCode, $"svn.authorsfile should not be written to the new repository: {authorsConfig.StandardOutput}");
 	}
 
 	private static async Task AssertSvnToolsAvailableAsync()
