@@ -70,7 +70,7 @@ public class SvnToGitMigratorTests
 			SvnToGitMigrator migrator = new(CreateConfig(directory), (_, arguments, _) =>
 			{
 				string[] args = [.. arguments];
-				return Task.FromResult(args[0] == "svn" && args[1] == "clone"
+				return Task.FromResult(IsSvnClone(args)
 					? new ProcessResult(1, string.Empty, GitSvnCloneFailureStderr)
 					: new ProcessResult(0, string.Empty, string.Empty));
 			});
@@ -1071,7 +1071,7 @@ public class SvnToGitMigratorTests
 			SvnToGitMigrator migrator = new(CreateConfig(directory), (fileName, arguments, onLine, _) =>
 			{
 				string[] args = [.. arguments];
-				if (args[0] == "svn" && args[1] == "clone")
+				if (IsSvnClone(args))
 				{
 					onLine("Initialized empty Git repository in /tmp/git/.git/");
 					onLine("\tA\ttrunk/readme.txt");
@@ -1129,6 +1129,10 @@ public class SvnToGitMigratorTests
 	{
 		Assert.IsNull(SvnToGitMigrator.ParseFetchedRevision(line));
 	}
+
+	// The clone runs as "git -C <path> -c ... svn clone ...", so look for the subcommand wherever it starts
+	private static bool IsSvnClone(string[] args) =>
+		Enumerable.Range(0, args.Length - 1).Any(i => args[i] == "svn" && args[i + 1] == "clone");
 
 	private static bool IsGitSvnVersion(string command) => command.StartsWith("git svn --version", StringComparison.Ordinal);
 
