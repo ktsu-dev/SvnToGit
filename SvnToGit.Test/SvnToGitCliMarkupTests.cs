@@ -251,7 +251,7 @@ public class SvnToGitCliMarkupTests
 		SvnMigrationConfig? config = SvnToGitCli.CollectMigrationConfiguration(console);
 
 		Assert.IsNotNull(config, console.Output);
-		Assert.AreEqual(BracketedPath, config.SvnRepositoryPath);
+		Assert.AreEqual(Path.GetFullPath(BracketedPath), config.SvnRepositoryPath);
 		Assert.AreEqual(SvnToGitCli.DefaultGitPath(BracketedPath), config.GitRepositoryPath);
 		CollectionAssert.AreEqual(ExpectedExcludedTags, config.ExcludeTags.ToArray());
 		Assert.IsEmpty(config.ExcludeBranches);
@@ -284,7 +284,7 @@ public class SvnToGitCliMarkupTests
 		SvnMigrationConfig? config = SvnToGitCli.CollectMigrationConfiguration(console);
 
 		Assert.IsNotNull(config, console.Output);
-		Assert.AreEqual("/srv/authors [2024].txt", config.AuthorsFile);
+		Assert.AreEqual(Path.GetFullPath("/srv/authors [2024].txt"), config.AuthorsFile);
 	}
 
 	[TestMethod]
