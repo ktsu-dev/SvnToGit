@@ -71,6 +71,46 @@ public class ProcessRunnerTests
 	/// <summary>
 	/// Writes a script that echoes its first argument, and returns its full path.
 	/// </summary>
+	[TestMethod]
+	public async Task RunCommandAsync_WithALineCallback_ReportsEachLineAndKeepsTheOutput()
+	{
+		string directory = CreateTempDirectoryWithSpaces();
+
+		try
+		{
+			string executable = WriteEchoScript(directory);
+			List<string> lines = [];
+
+			ProcessResult result = await ProcessRunner.RunCommandAsync(executable, ["hello"], lines.Add, TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.AreEqual(0, result.ExitCode, result.StandardError);
+			Assert.AreEqual("hello", string.Join("|", lines));
+			Assert.Contains("hello", result.StandardOutput);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void LineSplitter_JoinsLinesSplitAcrossChunks()
+	{
+		List<string> lines = [];
+		LineSplitter splitter = new(lines.Add);
+
+		splitter.Append("r1 = a (trunk)\r\nr2");
+		splitter.Append(" = b (trunk)\n\n");
+		splitter.Append("last line");
+		Assert.AreEqual("r1 = a (trunk)|r2 = b (trunk)|", string.Join("|", lines));
+
+		splitter.Flush();
+		Assert.AreEqual("r1 = a (trunk)|r2 = b (trunk)||last line", string.Join("|", lines));
+
+		splitter.Flush();
+		Assert.HasCount(4, lines, "Flushing with nothing pending reports no extra line.");
+	}
+
 	private static string WriteEchoScript(string directory)
 	{
 		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
