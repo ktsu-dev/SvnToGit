@@ -1,6 +1,30 @@
-## v2.3.4-pre.2 (prerelease)
+## v2.4.0 (minor)
 
-Changes since v2.3.4-pre.1:
+Changes since v2.3.0:
 
-- Bump Polyfill from 12.0.0 to 12.1.0 (dependabot[bot])
+- Match git svn clone after git's -C and -c options in two migrator tests [patch] (Claude)
+- Expand ~ and drop quotes from paths typed at the CLI's prompts [patch] (Claude)
+- Report each revision git-svn fetches while cloning [minor] (Claude)
+- Refuse an authors file git-svn would partly ignore, before the clone starts [patch] (Claude)
+- Report only the lines that explain a failed git command (Claude)
+- Test that a relative authors file reaches the clone as a full path (Claude)
+- Keep the user's git config from changing what git svn clone imports (Claude)
+- Keep the warnings collected before a Cleanup failure (Claude)
+- End the CLI's progress bar on the migration's outcome [patch] (Claude)
+- Tag a re-created SVN tag on the revision it was copied from [patch] (Claude)
+- Keep a trailing Unicode space in SVN branch and tag names [patch] (Claude)
+- Move the disallowed-name warning out of the ref cleanup loop (Claude)
+- Give SVN branches and tags with spaces Git names without %XX escapes [patch] (Claude)
+- Escape a literal % in a local SVN repository path [patch] (Claude)
+- Refuse a Git repository path that already has something in it [patch] (Claude)
+- Rename an SVN tag that differs from another only by case [patch] (#167) (matt-edmondson)
+- Refuse an SVN working copy or other non-repository folder as the local SVN repository [patch] (#163) (matt-edmondson)
+- Rename an SVN tag that shares its name with a branch instead of leaving an ambiguous ref [patch] (#164) (matt-edmondson)
+- Rename an SVN branch whose name differs from a local branch only by case [patch] (#166) (matt-edmondson)
+- Create SVN tags as lightweight tags whatever tag.gpgSign says [patch] (#160) (matt-edmondson)
+- Migrate an SVN branch named git-svn instead of silently leaving it out [patch] (#157) (matt-edmondson)
+- List git-svn remote refs with for-each-ref so color.ui and column.ui cannot drop them [patch] (#156) (matt-edmondson)
+- Escape the proposed Git path in the prompt default instead of cancelling the migration [patch] (#155) (matt-edmondson)
+- Regenerate CompatibilitySuppressions.xml for the TFMs the SDK now builds [patch] (#153) (matt-edmondson)
+- Propose a Git path beside "." or ".." instead of inside it [patch] (Claude)
 
