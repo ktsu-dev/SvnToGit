@@ -447,11 +447,20 @@ public class SvnToGitMigrator
 
 		// Create every branch before any tag, so a tag is checked against the full set of branch names
 		// whatever order the refs are listed in (origin/tags/* sorts before most branch names)
-		foreach (string remoteRef in branchRefs)
+		List<(string RemoteRef, string SvnName, string Name)> branches = [.. branchRefs.Select(remoteRef =>
 		{
 			string svnName = SvnName(remoteRef[GitSvnRemotePrefix.Length..]);
-			string name = AllowedGitName(svnName, "branch", warnings);
-			string branchName = UnusedBranchName(name, takenBranchNames);
+			return (remoteRef, svnName, AllowedGitName(svnName, "branch", warnings));
+		})];
+
+		// Every branch's name is chosen before any is created, so a rename never takes the name of an SVN
+		// branch listed after it, such as master's rename taking svn-master's (ktsu-dev/SvnToGit#139)
+		List<string> branchNames = AssignBranchNames([.. branches.Select(branch => branch.Name)], takenBranchNames);
+
+		for (int i = 0; i < branches.Count; i++)
+		{
+			(string remoteRef, string svnName, string name) = branches[i];
+			string branchName = branchNames[i];
 			if (branchName != name)
 			{
 				warnings.Add($"Cleanup: SVN branch {svnName} was migrated as {branchName}, because a branch named {name} already exists");
@@ -574,6 +583,43 @@ public class SvnToGitMigrator
 
 		// git branch and git tag would read a name starting with - as an option
 		return name.StartsWith('-') ? $"_{name[1..]}" : name;
+	}
+
+	/// <summary>
+	/// Chooses the Git name of each SVN branch. A branch keeps its own name unless a local branch or an
+	/// earlier SVN branch has it (compared without case); the rest are renamed with
+	/// <see cref="UnusedBranchName"/>, avoiding the local branches and every SVN branch's name, so a rename
+	/// never takes the name of an SVN branch that comes later in the list.
+	/// </summary>
+	/// <param name="names">The branches' Git names, in the order they are listed.</param>
+	/// <param name="localBranchNames">The names of the branches that already exist.</param>
+	/// <returns>The name to create each branch under, in the same order as <paramref name="names"/>.</returns>
+	internal static List<string> AssignBranchNames(IReadOnlyList<string> names, IEnumerable<string> localBranchNames)
+	{
+		HashSet<string> taken = new(localBranchNames, StringComparer.OrdinalIgnoreCase);
+		string?[] assigned = new string?[names.Count];
+
+		// First every branch whose own name is free takes it. After this every SVN name is in taken,
+		// either because its branch took it or because something already had it.
+		for (int i = 0; i < names.Count; i++)
+		{
+			if (taken.Add(names[i]))
+			{
+				assigned[i] = names[i];
+			}
+		}
+
+		for (int i = 0; i < names.Count; i++)
+		{
+			if (assigned[i] is null)
+			{
+				string renamed = UnusedBranchName(names[i], taken);
+				taken.Add(renamed);
+				assigned[i] = renamed;
+			}
+		}
+
+		return [.. assigned.Select(name => name!)];
 	}
 
 	/// <summary>
