@@ -323,6 +323,87 @@ public class SvnToGitIntegrationTests
 		}
 	}
 
+	[TestMethod]
+	public async Task MigrateAsync_BranchCopiedFromAnExcludedBranch_LeavesNoGitSvnRevisionRef()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await CreateSvnRepositoryAsync(directory, svnRepository).ConfigureAwait(false);
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch feature2 from feature", $"{url}/branches/feature", $"{url}/branches/feature2").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Create the keep branch", $"{url}/trunk", $"{url}/branches/keep").ConfigureAwait(false);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+				ExcludeBranches = ["feature"],
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string branches = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/heads").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedBranchesWithoutExcluded, branches.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_CopiesFromOutsideTheLayout_LeaveNoGitSvnRevisionRefs()
+	{
+		await AssertSvnToolsAvailableAsync().ConfigureAwait(false);
+
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			string svnRepository = Path.Combine(directory, "svn");
+			await RunAsync("svnadmin", "create", svnRepository).ConfigureAwait(false);
+			string url = SvnToGitMigrator.LocalPathToFileUrl(Path.GetFullPath(svnRepository));
+			await RunAsync("svn", "mkdir", "--quiet", "-m", "Create the layout", $"{url}/trunk", $"{url}/trunk/sub", $"{url}/branches", $"{url}/tags", $"{url}/other").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Branch a trunk subdirectory", $"{url}/trunk/sub", $"{url}/branches/subbranch").ConfigureAwait(false);
+			await RunAsync("svn", "copy", "--quiet", "-m", "Tag a path outside the layout", $"{url}/other", $"{url}/tags/weird").ConfigureAwait(false);
+
+			string gitRepository = Path.Combine(directory, "git");
+			SvnToGitMigrator migrator = new(new SvnMigrationConfig
+			{
+				SvnRepositoryPath = svnRepository,
+				GitRepositoryPath = gitRepository,
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			string branches = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/heads").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedBranchesFromOutsideTheLayout, branches.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			string tags = await RunAsync("git", "-C", gitRepository, "for-each-ref", "--format=%(refname:short)", "refs/tags").ConfigureAwait(false);
+			CollectionAssert.AreEquivalent(ExpectedTagsFromOutsideTheLayout, tags.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+			Assert.IsTrue(
+				result.Warnings.Any(warning => warning.Contains("subbranch@", StringComparison.Ordinal)),
+				$"skipping git-svn's revision refs should be reported: {string.Join(Environment.NewLine, result.Warnings)}");
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	private static readonly string[] ExpectedBranchesWithoutExcluded = ["master", "feature2", "keep"];
+
+	private static readonly string[] ExpectedBranchesFromOutsideTheLayout = ["master", "subbranch"];
+
+	private static readonly string[] ExpectedTagsFromOutsideTheLayout = ["weird"];
+
 	private static readonly string[] ExpectedRenamedTag = ["svn-feature"];
 
 	private static readonly string[] ExpectedSanitizedBranches = ["master", "feature", "my-feature"];

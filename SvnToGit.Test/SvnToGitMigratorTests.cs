@@ -951,6 +951,19 @@ public class SvnToGitMigratorTests
 		Assert.AreEqual(expected, SvnToGitMigrator.GitRefName(svnName));
 
 	[TestMethod]
+	[DataRow("origin/feature2@7", true)]
+	[DataRow("origin/tags/weird@3", true)]
+	[DataRow("origin/subbranch@12345", true)]
+	[DataRow("origin/feature", false)]
+	[DataRow("origin/user@example", false)]
+	[DataRow("origin/v1@", false)]
+	[DataRow("origin/@7", false)]
+	[DataRow("origin/tags/@7", false)]
+	[DataRow("origin/a@7/b", false)]
+	public void IsGitSvnRevisionRef_MatchesOnlyNameAtRevision(string remoteRef, bool expected) =>
+		Assert.AreEqual(expected, SvnToGitMigrator.IsGitSvnRevisionRef(remoteRef));
+
+	[TestMethod]
 	public async Task GitRefName_EveryResult_PassesGitCheckRefFormat()
 	{
 		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "café"];
