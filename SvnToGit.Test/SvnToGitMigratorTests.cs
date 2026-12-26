@@ -793,6 +793,56 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnBranchesNamedXAndSvnX_KeepsSvnXAndRenamesXPastIt()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// SVN has branches master and svn-master, and git-svn made local master from trunk. origin/master
+			// is listed first, and used to take svn-master from the SVN branch of that name (ktsu-dev/SvnToGit#139)
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
+			string svnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch master").ConfigureAwait(false);
+			string svnSvnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch svn-master").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/master", svnMaster).ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/svn-master", svnSvnMaster).ConfigureAwait(false);
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.AreEqual(trunk, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/master").ConfigureAwait(false));
+			Assert.AreEqual(svnSvnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/svn-master").ConfigureAwait(false));
+			Assert.AreEqual(svnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/svn-master-2").ConfigureAwait(false));
+			Assert.HasCount(1, result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+			Assert.Contains("SVN branch master was migrated as svn-master-2", result.Warnings[0]);
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public void AssignBranchNames_ReservesEverySvnNameBeforeRenaming()
+	{
+		Assert.AreEqual(
+			"svn-master-2, svn-master, feature",
+			string.Join(", ", SvnToGitMigrator.AssignBranchNames(["master", "svn-master", "feature"], ["master"])));
+	}
+
+	[TestMethod]
+	public void AssignBranchNames_NamesThatDifferOnlyByCase_RenamesTheSecond()
+	{
+		Assert.AreEqual(
+			"Feature, svn-feature",
+			string.Join(", ", SvnToGitMigrator.AssignBranchNames(["Feature", "feature"], [])));
+	}
+
+	[TestMethod]
 	[DataRow("Master")]
 	[DataRow("MASTER")]
 	public async Task MigrateAsync_SvnBranchNamedLikeAnExistingLocalBranchButForCase_MigratesItUnderAnotherNameWithAWarning(string svnBranch)
