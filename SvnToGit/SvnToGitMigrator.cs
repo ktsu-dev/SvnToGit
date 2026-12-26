@@ -437,9 +437,20 @@ public class SvnToGitMigrator
 		// Parse remote refs. Trunk is already the checked-out branch, and is matched exactly, so a branch
 		// whose name merely contains "trunk" is still migrated. The clone is always --stdlayout, so an
 		// origin/git-svn ref here is a real SVN branch named git-svn, and is migrated like any other.
-		List<string> remoteRefs = [.. RefLines(result.StandardOutput)
+		List<string> gitSvnRefs = [.. RefLines(result.StandardOutput)
 			.Where(line => line.StartsWith(GitSvnRemotePrefix, StringComparison.Ordinal))
-			.Where(line => line is not TrunkRemoteRef)
+			.Where(line => line is not TrunkRemoteRef)];
+
+		// git-svn keeps history it could not attach to a branch or tag, such as the excluded branch another
+		// was copied from, or a path outside the layout, under <name>@<revision>. Those are its plumbing,
+		// not SVN branches or tags, and migrating one would bring back history the user excluded.
+		foreach (string revisionRef in gitSvnRefs.Where(IsGitSvnRevisionRef))
+		{
+			warnings.Add($"Cleanup: git-svn's ref {SvnName(revisionRef[GitSvnRemotePrefix.Length..])} was not migrated, because it holds history git-svn could not attach to an SVN branch or tag");
+		}
+
+		List<string> remoteRefs = [.. gitSvnRefs
+			.Where(line => !IsGitSvnRevisionRef(line))
 			.Where(line => !IsExcludedRemoteRef(line))];
 
 		List<string> branchRefs = [.. remoteRefs.Where(remoteRef => !IsTagRef(remoteRef))];
@@ -503,6 +514,19 @@ public class SvnToGitMigrator
 		}
 
 		return result;
+	}
+
+	/// <summary>
+	/// Whether <paramref name="remoteRef"/> is one of git-svn's <c>&lt;name&gt;@&lt;revision&gt;</c> refs, which hold
+	/// history it could not attach to the branch or tag it tracks
+	/// </summary>
+	/// <param name="remoteRef">The remote ref, such as <c>origin/feature2@7</c> or <c>origin/tags/weird@3</c></param>
+	internal static bool IsGitSvnRevisionRef(string remoteRef)
+	{
+		int at = remoteRef.LastIndexOf('@');
+		return at > remoteRef.LastIndexOf('/') + 1
+			&& at < remoteRef.Length - 1
+			&& remoteRef[(at + 1)..].All(IsAsciiDigit);
 	}
 
 	/// <summary>
