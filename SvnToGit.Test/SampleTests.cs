@@ -25,7 +25,7 @@ public class SvnMigrationConfigTests
 	}
 
 	[TestMethod]
-	public void SvnMigrationConfig_PreserveEmptyDirectories_DefaultsToTrue()
+	public void SvnMigrationConfig_PreserveEmptyDirectories_DefaultsToFalse()
 	{
 		// Arrange & Act
 		SvnMigrationConfig config = new()
@@ -35,6 +35,6 @@ public class SvnMigrationConfigTests
 		};
 
 		// Assert
-		Assert.IsTrue(config.PreserveEmptyDirectories);
+		Assert.IsFalse(config.PreserveEmptyDirectories);
 	}
 }

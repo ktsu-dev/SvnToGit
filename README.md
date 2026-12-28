@@ -14,7 +14,7 @@ A guided .NET 10 CLI that migrates a Subversion repository to Git, wrapping `git
 
 `SvnToGit.Cli` is a menu-driven TUI that walks a user through:
 
-1. **Clone** — runs `git svn clone <svn-path> <git-path> --stdlayout`, with optional `--authors-file` and `--preserve-empty-dirs`.
+1. **Clone** — runs `git svn clone <svn-path> <git-path> --stdlayout`, with optional `--authors-file` and `--preserve-empty-dirs`. Preserving empty directories is off by default, because git-svn's `--preserve-empty-dirs` fails the clone with `Failed to strip path` once a directory in the SVN history has lost its last file; when that happens with the option on, the error says so.
 2. **Cleanup refs** — converts the remote `git-svn` branches into local Git branches and SVN tags into Git tags. A name that is already taken gets an `svn-` prefix with a warning: a branch named like an existing branch, or a tag named like a branch (such as `branches/1.0` and `tags/1.0`), so no name is left ambiguous. A name Git does not allow, such as `branches/my feature` or `tags/release 2`, has each disallowed character replaced with `-` (`my-feature`, `release-2`), also with a warning.
 3. **Finalize** — runs `git gc --aggressive`.
 4. **Report** — exit status with the path of the new Git repository.
@@ -63,7 +63,7 @@ The TUI presents four options:
 | SVN repository URL or local path | yes | An `http://`, `https://`, `svn://`, `svn+ssh://` or `file://` URL, or the directory of a local repository made by `svnadmin create`, which is passed to git-svn as a `file://` URL. A working copy from `svn checkout` is not a repository and is refused: give its repository URL instead (`svn info --show-item repos-root-url`). |
 | Git repository path | no | Defaults to `<name>-git`, where `<name>` is the last segment of the URL or path. It must not exist yet, or be an empty folder: the migration refuses a folder with anything in it, including an existing Git repository. |
 | Authors file | no | One mapping per line: `svnuser = Full Name <email@example.com>`. Add `(no author) = Full Name <email@example.com>` if any revision has no `svn:author`, as is common after cvs2svn or svnsync. Save it as UTF-8 without a byte order mark. Validation refuses a BOM and names every line that is not a mapping (blank lines and `#` lines are allowed), because git-svn would drop those lines and fail partway through the clone. |
-| Preserve empty directories | no | Defaults to `yes`. |
+| Preserve empty directories | no | Defaults to `no`. git-svn's `--preserve-empty-dirs` fails the clone with `Failed to strip path` once a directory in the SVN history has lost its last file. |
 | Advanced options | no | Toggles exclude-tags / exclude-branches lists. |
 
 > Excluded tags and branches are matched by exact name. They are passed to `git svn clone` as an `--ignore-refs` pattern so they are never fetched, and the cleanup phase does not create branches or tags for them. Every other SVN tag becomes a Git tag, on the copied revision when the tag commit git-svn records changes nothing.

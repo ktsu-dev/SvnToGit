@@ -288,6 +288,24 @@ public class SvnToGitCliMarkupTests
 	}
 
 	[TestMethod]
+	public void CollectMigrationConfiguration_PreserveEmptyDirectoriesDefaultAccepted_LeavesItOff()
+	{
+		using TestConsole console = new();
+		console.Profile.Width = 500;
+		console.Interactive();
+		console.Input.PushTextWithEnter(BracketedPath);
+		console.Input.PushKey(ConsoleKey.Enter); // accept the proposed Git path
+		console.Input.PushTextWithEnter("n"); // no authors file
+		console.Input.PushKey(ConsoleKey.Enter); // accept the default for preserving empty directories
+		console.Input.PushKey(ConsoleKey.Enter); // no advanced options
+
+		SvnMigrationConfig? config = SvnToGitCli.CollectMigrationConfiguration(console);
+
+		Assert.IsNotNull(config, console.Output);
+		Assert.IsFalse(config.PreserveEmptyDirectories);
+	}
+
+	[TestMethod]
 	public void CollectMigrationConfiguration_InputCancelled_ReportsItAndReturnsNull()
 	{
 		using TestConsole console = new();
