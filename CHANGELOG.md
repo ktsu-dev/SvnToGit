@@ -1,3 +1,16 @@
+## v2.4.1 (patch)
+
+Changes since v2.4.0:
+
+- [patch] Skip git-svn's name@revision refs instead of migrating them (Claude)
+- Reserve every SVN branch name before renaming any [patch] (Claude)
+
+## v2.4.1-pre.1 (prerelease)
+
+Changes since v2.4.0:
+
+- Bump the ktsu group with 10 updates (dependabot[bot])
+
 ## v2.4.0 (minor)
 
 Changes since v2.3.0:

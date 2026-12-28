@@ -3,7 +3,7 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
   <ItemGroup>
-    <PackageVersion Include="ktsu.Extensions" Version="1.10.3" />
+    <PackageVersion Include="ktsu.Extensions" Version="1.10.4" />
     <PackageVersion Include="ktsu.RunCommand" Version="1.9.6" />
     <PackageVersion Include="Microsoft.Testing.Extensions.CrashDump" Version="1.7.2" />
     <PackageVersion Include="Microsoft.Testing.Extensions.Fakes" Version="17.14.1" />

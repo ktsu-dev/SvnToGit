@@ -214,6 +214,70 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public void ValidateConfiguration_CalledTwice_StartsGitSvnOnce()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public void ValidateConfiguration_GitSvnMissing_IsReportedOnEveryCallFromOneCheck()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: args => args is ["svn", "--version"], commands));
+
+			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
+			Assert.Contains("git-svn is not available. Please install Git with SVN support", migrator.ValidateConfiguration());
+
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	public async Task MigrateAsync_AfterValidateConfiguration_StartsGitSvnOnce()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<string> commands = [];
+			SvnToGitMigrator migrator = new(CreateConfig(directory), StubRunner(failWhen: _ => false, commands));
+
+			Assert.IsEmpty(migrator.ValidateConfiguration());
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.ContainsSingle(IsGitSvnVersion, commands, string.Join(Environment.NewLine, commands));
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
 	public void ValidateConfiguration_GitPathIsAnExistingFile_ReportsAnError()
 	{
 		string directory = CreateTempDirectory();
@@ -463,6 +527,41 @@ public class SvnToGitMigratorTests
 
 			string clone = commands.Single(c => c.Contains(" svn clone ", StringComparison.Ordinal));
 			Assert.Contains($" --authors-file={Path.GetFullPath(authorsFile)} ", clone);
+		}
+		finally
+		{
+			Directory.Delete(directory, recursive: true);
+		}
+	}
+
+	[TestMethod]
+	[DataRow(typeof(InvalidOperationException), "Failed to execute git command: git went away")]
+	[DataRow(typeof(System.ComponentModel.Win32Exception), "Git executable not found: git went away")]
+	[DataRow(typeof(FileNotFoundException), "Git executable not found: git went away")]
+	public async Task MigrateAsync_CloneThrows_ReportsAnErrorAndFailsTheCloningPhase(Type exceptionType, string expectedStep)
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			List<MigrationProgress> reports = [];
+			Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> succeed = StubRunner(failWhen: _ => false);
+			SvnToGitMigrator migrator = new(CreateConfig(directory), (fileName, arguments, cancellationToken) =>
+			{
+				string[] args = [.. arguments];
+				return IsGitSvnClone(args)
+					? throw (Exception)Activator.CreateInstance(exceptionType, "git went away")!
+					: succeed(fileName, args, cancellationToken);
+			});
+
+			MigrationResult result = await migrator.MigrateAsync(new SynchronousProgress(reports.Add), TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsFalse(result.Success);
+			Assert.HasCount(1, result.Errors);
+			Assert.StartsWith("Cloning failed", result.Errors[0]);
+			Assert.Contains("git went away", result.Errors[0]);
+			MigrationProgress error = reports.Single(report => report.Phase == "Error");
+			Assert.AreEqual(expectedStep, error.CurrentStep);
 		}
 		finally
 		{
@@ -793,6 +892,56 @@ public class SvnToGitMigratorTests
 	}
 
 	[TestMethod]
+	public async Task MigrateAsync_SvnBranchesNamedXAndSvnX_KeepsSvnXAndRenamesXPastIt()
+	{
+		string directory = CreateTempDirectory();
+
+		try
+		{
+			SvnMigrationConfig config = CreateConfig(directory);
+			await CreateGitSvnCloneAsync(config.GitRepositoryPath).ConfigureAwait(false);
+
+			// SVN has branches master and svn-master, and git-svn made local master from trunk. origin/master
+			// is listed first, and used to take svn-master from the SVN branch of that name (ktsu-dev/SvnToGit#139)
+			string trunk = await GitAsync(config.GitRepositoryPath, "rev-parse", "master").ConfigureAwait(false);
+			string svnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch master").ConfigureAwait(false);
+			string svnSvnMaster = await CommitTreeAsync(config.GitRepositoryPath, trunk, "Create branch svn-master").ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/master", svnMaster).ConfigureAwait(false);
+			await GitAsync(config.GitRepositoryPath, "update-ref", "refs/remotes/origin/svn-master", svnSvnMaster).ConfigureAwait(false);
+			SvnToGitMigrator migrator = new(config, RealGitRunnerWithStubbedSvn(StageClone(config.GitRepositoryPath)));
+
+			MigrationResult result = await migrator.MigrateAsync(cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
+			Assert.IsTrue(result.Success, string.Join(Environment.NewLine, result.Errors));
+			Assert.AreEqual(trunk, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/master").ConfigureAwait(false));
+			Assert.AreEqual(svnSvnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/svn-master").ConfigureAwait(false));
+			Assert.AreEqual(svnMaster, await GitAsync(config.GitRepositoryPath, "rev-parse", "refs/heads/svn-master-2").ConfigureAwait(false));
+			Assert.HasCount(1, result.Warnings, string.Join(Environment.NewLine, result.Warnings));
+			Assert.Contains("SVN branch master was migrated as svn-master-2", result.Warnings[0]);
+		}
+		finally
+		{
+			DeleteDirectory(directory);
+		}
+	}
+
+	[TestMethod]
+	public void AssignBranchNames_ReservesEverySvnNameBeforeRenaming()
+	{
+		Assert.AreEqual(
+			"svn-master-2, svn-master, feature",
+			string.Join(", ", SvnToGitMigrator.AssignBranchNames(["master", "svn-master", "feature"], ["master"])));
+	}
+
+	[TestMethod]
+	public void AssignBranchNames_NamesThatDifferOnlyByCase_RenamesTheSecond()
+	{
+		Assert.AreEqual(
+			"Feature, svn-feature",
+			string.Join(", ", SvnToGitMigrator.AssignBranchNames(["Feature", "feature"], [])));
+	}
+
+	[TestMethod]
 	[DataRow("Master")]
 	[DataRow("MASTER")]
 	public async Task MigrateAsync_SvnBranchNamedLikeAnExistingLocalBranchButForCase_MigratesItUnderAnotherNameWithAWarning(string svnBranch)
@@ -947,13 +1096,28 @@ public class SvnToGitMigratorTests
 	[DataRow("release.lock", "release-lock")]
 	[DataRow("ends.", "ends-")]
 	[DataRow("@", "_")]
+	[DataRow("HEAD", "_HEAD")]
+	[DataRow("release/HEAD", "release/HEAD")]
 	public void GitRefName_ReplacesWhatGitRejects(string svnName, string expected) =>
 		Assert.AreEqual(expected, SvnToGitMigrator.GitRefName(svnName));
 
 	[TestMethod]
+	[DataRow("origin/feature2@7", true)]
+	[DataRow("origin/tags/weird@3", true)]
+	[DataRow("origin/subbranch@12345", true)]
+	[DataRow("origin/feature", false)]
+	[DataRow("origin/user@example", false)]
+	[DataRow("origin/v1@", false)]
+	[DataRow("origin/@7", false)]
+	[DataRow("origin/tags/@7", false)]
+	[DataRow("origin/a@7/b", false)]
+	public void IsGitSvnRevisionRef_MatchesOnlyNameAtRevision(string remoteRef, bool expected) =>
+		Assert.AreEqual(expected, SvnToGitMigrator.IsGitSvnRevisionRef(remoteRef));
+
+	[TestMethod]
 	public async Task GitRefName_EveryResult_PassesGitCheckRefFormat()
 	{
-		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "café"];
+		string[] names = ["my feature", "a~b^c:d?e*f[g\\h", "tab\there", "a...b", "x@{y", ".hidden", "release.lock", "ends.", "@", "-x", "HEAD", "café"];
 		foreach (string name in names)
 		{
 			string gitName = SvnToGitMigrator.GitRefName(name);
@@ -1143,6 +1307,8 @@ public class SvnToGitMigratorTests
 	{
 		Assert.IsNull(SvnToGitMigrator.ParseFetchedRevision(line));
 	}
+
+	private static bool IsGitSvnVersion(string command) => command.StartsWith("git svn --version", StringComparison.Ordinal);
 
 	private static SvnMigrationConfig CreateConfig(string directory) => new()
 	{

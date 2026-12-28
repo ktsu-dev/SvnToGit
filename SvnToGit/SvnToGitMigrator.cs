@@ -16,6 +16,10 @@ public class SvnToGitMigrator
 	private readonly Func<string, IEnumerable<string>, CancellationToken, Task<ProcessResult>> _runCommand;
 	private readonly Func<string, IEnumerable<string>, Action<string>, CancellationToken, Task<ProcessResult>> _runStreamingCommand;
 
+	// Starting git-svn loads Perl, which is slow on Windows, and validation runs again at the start of
+	// MigrateAsync, so each migrator asks git-svn whether it is installed only once
+	private bool? _gitSvnAvailable;
+
 	/// <summary>
 	/// Initializes a new instance of the <see cref="SvnToGitMigrator"/> class
 	/// </summary>
@@ -54,6 +58,7 @@ public class SvnToGitMigrator
 	/// Validates the migration configuration
 	/// </summary>
 	/// <returns>List of validation errors, empty if valid</returns>
+	/// <remarks>Whether git-svn is installed is checked on the first call only, and remembered for this migrator.</remarks>
 	public IReadOnlyList<string> ValidateConfiguration()
 	{
 		List<string> errors = [];
@@ -104,7 +109,7 @@ public class SvnToGitMigrator
 		}
 
 		// Check if git-svn is available
-		if (!IsGitSvnAvailable())
+		if (!(_gitSvnAvailable ??= IsGitSvnAvailable()))
 		{
 			errors.Add("git-svn is not available. Please install Git with SVN support");
 		}
@@ -214,19 +219,19 @@ public class SvnToGitMigrator
 			}
 
 			// Phase 2: Clone SVN repository using git-svn
-			progress?.Report(new MigrationProgress("Cloning", "Cloning SVN repository with git-svn", 30, default, default));
+			progress?.Report(new MigrationProgress(CloningPhase, "Cloning SVN repository with git-svn", 30, default, default));
 
 			GitCommandResult cloneResult = await CloneSvnRepositoryAsync(progress, cancellationToken).ConfigureAwait(false);
 			if (!cloneResult.Success)
 			{
-				return Failed("Cloning", ExplainCloneFailure(cloneResult.StandardError));
+				return Failed(CloningPhase, ExplainCloneFailure(cloneResult.StandardError));
 			}
 
 			// git svn clone --stdlayout exits 0 having imported nothing when the URL has no top-level
 			// trunk/branches/tags, such as a flat repository or the trunk URL itself, so check for history
 			if (!await HasCommitsAsync(cancellationToken).ConfigureAwait(false))
 			{
-				return Failed("Cloning", NoCommitsImportedError);
+				return Failed(CloningPhase, NoCommitsImportedError);
 			}
 
 			// Phase 3: Clean up git-svn references
@@ -383,7 +388,7 @@ public class SvnToGitMigrator
 			if (progress is not null && ParseFetchedRevision(line) is (long revision, string gitRef))
 			{
 				fetched++;
-				progress.Report(new MigrationProgress("Cloning", $"Fetched r{revision} ({gitRef})", 30, fetched, default));
+				progress.Report(new MigrationProgress(CloningPhase, $"Fetched r{revision} ({gitRef})", 30, fetched, default));
 			}
 		}
 
@@ -454,9 +459,20 @@ public class SvnToGitMigrator
 		// Parse remote refs. Trunk is already the checked-out branch, and is matched exactly, so a branch
 		// whose name merely contains "trunk" is still migrated. The clone is always --stdlayout, so an
 		// origin/git-svn ref here is a real SVN branch named git-svn, and is migrated like any other.
-		List<string> remoteRefs = [.. RefLines(result.StandardOutput)
+		List<string> gitSvnRefs = [.. RefLines(result.StandardOutput)
 			.Where(line => line.StartsWith(GitSvnRemotePrefix, StringComparison.Ordinal))
-			.Where(line => line is not TrunkRemoteRef)
+			.Where(line => line is not TrunkRemoteRef)];
+
+		// git-svn keeps history it could not attach to a branch or tag, such as the excluded branch another
+		// was copied from, or a path outside the layout, under <name>@<revision>. Those are its plumbing,
+		// not SVN branches or tags, and migrating one would bring back history the user excluded.
+		foreach (string revisionRef in gitSvnRefs.Where(IsGitSvnRevisionRef))
+		{
+			warnings.Add($"Cleanup: git-svn's ref {SvnName(revisionRef[GitSvnRemotePrefix.Length..])} was not migrated, because it holds history git-svn could not attach to an SVN branch or tag");
+		}
+
+		List<string> remoteRefs = [.. gitSvnRefs
+			.Where(line => !IsGitSvnRevisionRef(line))
 			.Where(line => !IsExcludedRemoteRef(line))];
 
 		List<string> branchRefs = [.. remoteRefs.Where(remoteRef => !IsTagRef(remoteRef))];
@@ -464,11 +480,20 @@ public class SvnToGitMigrator
 
 		// Create every branch before any tag, so a tag is checked against the full set of branch names
 		// whatever order the refs are listed in (origin/tags/* sorts before most branch names)
-		foreach (string remoteRef in branchRefs)
+		List<(string RemoteRef, string SvnName, string Name)> branches = [.. branchRefs.Select(remoteRef =>
 		{
 			string svnName = SvnName(remoteRef[GitSvnRemotePrefix.Length..]);
-			string name = AllowedGitName(svnName, "branch", warnings);
-			string branchName = UnusedBranchName(name, takenBranchNames);
+			return (remoteRef, svnName, AllowedGitName(svnName, "branch", warnings));
+		})];
+
+		// Every branch's name is chosen before any is created, so a rename never takes the name of an SVN
+		// branch listed after it, such as master's rename taking svn-master's (ktsu-dev/SvnToGit#139)
+		List<string> branchNames = AssignBranchNames([.. branches.Select(branch => branch.Name)], takenBranchNames);
+
+		for (int i = 0; i < branches.Count; i++)
+		{
+			(string remoteRef, string svnName, string name) = branches[i];
+			string branchName = branchNames[i];
 			if (branchName != name)
 			{
 				warnings.Add($"Cleanup: SVN branch {svnName} was migrated as {branchName}, because a branch named {name} already exists");
@@ -520,6 +545,19 @@ public class SvnToGitMigrator
 		}
 
 		return result;
+	}
+
+	/// <summary>
+	/// Whether <paramref name="remoteRef"/> is one of git-svn's <c>&lt;name&gt;@&lt;revision&gt;</c> refs, which hold
+	/// history it could not attach to the branch or tag it tracks
+	/// </summary>
+	/// <param name="remoteRef">The remote ref, such as <c>origin/feature2@7</c> or <c>origin/tags/weird@3</c></param>
+	internal static bool IsGitSvnRevisionRef(string remoteRef)
+	{
+		int at = remoteRef.LastIndexOf('@');
+		return at > remoteRef.LastIndexOf('/') + 1
+			&& at < remoteRef.Length - 1
+			&& remoteRef[(at + 1)..].All(IsAsciiDigit);
 	}
 
 	/// <summary>
@@ -589,8 +627,51 @@ public class SvnToGitMigrator
 			return "_";
 		}
 
+		// Nor the name HEAD: git branch rejects it, and a tag named HEAD is shadowed by the repository's HEAD
+		if (name == "HEAD")
+		{
+			return "_HEAD";
+		}
+
 		// git branch and git tag would read a name starting with - as an option
 		return name.StartsWith('-') ? $"_{name[1..]}" : name;
+	}
+
+	/// <summary>
+	/// Chooses the Git name of each SVN branch. A branch keeps its own name unless a local branch or an
+	/// earlier SVN branch has it (compared without case); the rest are renamed with
+	/// <see cref="UnusedBranchName"/>, avoiding the local branches and every SVN branch's name, so a rename
+	/// never takes the name of an SVN branch that comes later in the list.
+	/// </summary>
+	/// <param name="names">The branches' Git names, in the order they are listed.</param>
+	/// <param name="localBranchNames">The names of the branches that already exist.</param>
+	/// <returns>The name to create each branch under, in the same order as <paramref name="names"/>.</returns>
+	internal static List<string> AssignBranchNames(IReadOnlyList<string> names, IEnumerable<string> localBranchNames)
+	{
+		HashSet<string> taken = new(localBranchNames, StringComparer.OrdinalIgnoreCase);
+		string?[] assigned = new string?[names.Count];
+
+		// First every branch whose own name is free takes it. After this every SVN name is in taken,
+		// either because its branch took it or because something already had it.
+		for (int i = 0; i < names.Count; i++)
+		{
+			if (taken.Add(names[i]))
+			{
+				assigned[i] = names[i];
+			}
+		}
+
+		for (int i = 0; i < names.Count; i++)
+		{
+			if (assigned[i] is null)
+			{
+				string renamed = UnusedBranchName(names[i], taken);
+				taken.Add(renamed);
+				assigned[i] = renamed;
+			}
+		}
+
+		return [.. assigned.Select(name => name!)];
 	}
 
 	/// <summary>
@@ -722,7 +803,7 @@ public class SvnToGitMigrator
 				// git svn writes its routine chatter to stderr too, so report only the part that explains the failure.
 				// The progress report keeps the full stderr for diagnostics.
 				string error = SummarizeGitError(result.StandardError);
-				progress?.Report(new MigrationProgress("Error", $"Git command failed: {FirstLine(error)}", 0, default, default)
+				progress?.Report(new MigrationProgress(ErrorPhase, $"Git command failed: {FirstLine(error)}", 0, default, default)
 				{
 					Errors = [result.StandardError]
 				});
@@ -744,7 +825,7 @@ public class SvnToGitMigrator
 		}
 		catch (InvalidOperationException ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Failed to execute git command: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Failed to execute git command: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -758,7 +839,7 @@ public class SvnToGitMigrator
 		}
 		catch (System.ComponentModel.Win32Exception ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Git executable not found: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Git executable not found: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -772,7 +853,7 @@ public class SvnToGitMigrator
 		}
 		catch (FileNotFoundException ex)
 		{
-			progress?.Report(new MigrationProgress("Error", $"Git executable not found: {ex.Message}", 0, default, default)
+			progress?.Report(new MigrationProgress(ErrorPhase, $"Git executable not found: {ex.Message}", 0, default, default)
 			{
 				Errors = [ex.Message]
 			});
@@ -898,6 +979,16 @@ public class SvnToGitMigrator
 	private const string RemoteRefsNamespace = "refs/remotes/" + GitSvnRemotePrefix;
 
 	private static readonly char[] LineBreaks = ['\r', '\n'];
+
+	/// <summary>
+	/// The phase reported while git svn clone fetches the SVN history
+	/// </summary>
+	private const string CloningPhase = "Cloning";
+
+	/// <summary>
+	/// The phase of the progress report sent when a git command fails
+	/// </summary>
+	private const string ErrorPhase = "Error";
 
 	private const string TagsPrefix = "tags/";
 
